@@ -1,6 +1,7 @@
 name: App tests
 
-# Simulator build, unit tests, and UI checks. A passing run on main triggers the OTA release.
+# Simulator build, unit tests, and UI checks. A passing push to main then runs the OTA release
+# (job ota-release; Forgejo has no workflow_run trigger). ios-ota.yml remains for manual releases.
 on:
   push:
     branches:
@@ -145,3 +146,72 @@ jobs:
           path: ${{ runner.temp }}/*.xcresult
           if-no-files-found: ignore
           retention-days: 7
+
+  ota-release:
+    needs: app
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: remux-ios-ota
+      cancel-in-progress: false
+    runs-on: [middesk-macos, mac-mini-macos]
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: ${{ vars.IOS_DEVELOPER_DIR }}
+      DEVICE_UDID: ${{ vars.IOS_DEVICE_UDID }}
+      REMUX_PROFILE_UUID: ${{ vars.IOS_PROFILE_UUID }}
+      OTA_BASE_URL: ${{ vars.OTA_BASE_URL }}
+    steps:
+      - name: Check out the tested source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Prepare build tools
+        run: |
+          echo '/opt/homebrew/bin' >> "$GITHUB_PATH"
+          echo "$HOME/.rbenv/versions/3.2.2/bin" >> "$GITHUB_PATH"
+          test -d "$DEVELOPER_DIR"
+
+      - name: Install the pinned XcodeGen
+        env:
+          XCODEGEN_VERSION: 2.46.0
+          XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip_path="${RUNNER_TEMP}/xcodegen.zip"
+          curl --fail --location --silent --show-error --output "${zip_path}" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+
+          actual_sha256="$(shasum -a 256 "${zip_path}" | awk '{print $1}')"
+          if [[ "${actual_sha256}" != "${XCODEGEN_SHA256}" ]]; then
+            printf 'Checksum mismatch for XcodeGen %s.\n  expected: %s\n  actual:   %s\n' \
+              "${XCODEGEN_VERSION}" "${XCODEGEN_SHA256}" "${actual_sha256}" >&2
+            exit 1
+          fi
+
+          ditto -x -k "${zip_path}" "${RUNNER_TEMP}"
+          printf '%s\n' "${RUNNER_TEMP}/xcodegen/bin" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/xcodegen/bin/xcodegen" --version
+
+      - name: Fetch and verify GhosttyKit
+        run: |
+          scripts/fetch_ghosttykit.sh
+          scripts/fetch_ghosttykit.sh --verify
+
+      - name: Verify generated project
+        run: |
+          xcodegen generate
+          git diff --exit-code -- Remux.xcodeproj RemuxApp/Info.plist
+
+      - name: Build, verify, and publish
+        run: |
+          # Forgejo run numbers restarted at 1 (GitHub ended at build 1301), so offset past them.
+          build_number="$(((20 + GITHUB_RUN_NUMBER) * 100 + GITHUB_RUN_ATTEMPT))"
+          python3 scripts/ios/release.py "$build_number" --publish
+          {
+            echo '### Remux Dev OTA ready'
+            echo
+            echo "Install: $OTA_BASE_URL/latest/"
+          } >> "$GITHUB_STEP_SUMMARY"

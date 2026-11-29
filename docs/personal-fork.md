@@ -14,9 +14,9 @@ Use XcodeGen 2.46.0 and Xcode 26.3 or a compatible newer toolchain.
 CI runs on the existing Middesk infrastructure using repository-scoped
 `middesk-linux` and `middesk-macos` runners. Mac builds use four compiler jobs.
 Pull requests from other repositories do not run on these personal runners.
-The existing upstream unit tests and UI-test compilation remain part of CI.
+The fast `CI` workflow runs script and site checks on an always-on runner; the upstream unit tests and UI checks run in `App tests`.
 
-After successful main push CI, `iOS private OTA` builds the exact tested commit
+After `App tests` passes on a main push, `iOS private OTA` builds the exact tested commit
 and publishes it. A manual workflow dispatch on main can also release a build.
 Releases are serialized. Build numbers combine the workflow run number and
 attempt (`run number × 100 + attempt`), so a failed release can be retried.

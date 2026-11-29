@@ -23,14 +23,13 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: middesk-macos
+    runs-on: [middesk-macos, mac-mini-macos]
     timeout-minutes: 90
     env:
       DEVELOPER_DIR: ${{ vars.IOS_DEVELOPER_DIR }}
       DEVICE_UDID: ${{ vars.IOS_DEVICE_UDID }}
       REMUX_PROFILE_UUID: ${{ vars.IOS_PROFILE_UUID }}
       OTA_BASE_URL: ${{ vars.OTA_BASE_URL }}
-      OTA_SSH_HOST: ${{ vars.OTA_SSH_HOST }}
     steps:
       - name: Check out the tested source
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1

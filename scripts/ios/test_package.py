@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from package import package
-from publish import publish
+from publish import OTA_DIRECTORY, publish
 
 
 class PackageTest(unittest.TestCase):
@@ -40,12 +40,11 @@ class PackageTest(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 package(self.root, url, "a" * 40)
 
-    @patch("publish.subprocess.run")
-    def test_tampered_ipa_is_rejected_before_publication(self, command):
+    def test_tampered_ipa_is_rejected_before_publication(self):
         package(self.root, "https://example.test", "a" * 40)
         (self.root / "Remux.ipa").write_bytes(b"tampered")
         with self.assertRaisesRegex(ValueError, "checksum mismatch"), patch("publish.shutil.copyfile") as copy:
-            publish(self.root, "/mnt/b2/remux-ios-ota", "https://example.test")
+            publish(self.root, OTA_DIRECTORY, "https://example.test")
         copy.assert_not_called()
 
 

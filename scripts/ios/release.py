@@ -4,13 +4,13 @@ import argparse
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 from package import package
+from publish import OTA_DIRECTORY, publish as publish_package
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -54,18 +54,8 @@ def release(build, publish):
     metadata = package(package_dir, base_url, revision)
     print(json.dumps(metadata), flush=True)
     if publish:
-        host = os.environ["OTA_SSH_HOST"]
-        if not re.fullmatch(r"[A-Za-z0-9_.@-]+", host):
-            raise ValueError("Invalid OTA SSH host")
-        remote = "/tmp/" + output.name
-        ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host]
-        run(*ssh, "mkdir -m 700 " + shlex.quote(remote))
-        try:
-            run("scp", "-q", "-o", "BatchMode=yes", "-r", package_dir, host + ":" + remote + "/package")
-            run("scp", "-q", "-o", "BatchMode=yes", REPO / "scripts/ios/publish.py", host + ":" + remote + "/publish.py")
-            run(*ssh, shlex.join(["python3", remote + "/publish.py", remote + "/package", "/mnt/b2/remux-ios-ota", base_url]))
-        finally:
-            run(*ssh, "rm -rf -- " + shlex.quote(remote))
+        # The release runner is the Mac mini, which owns the T4 OTA directory.
+        publish_package(package_dir, OTA_DIRECTORY, base_url)
     # Retain the signed package and receipt; remove only this run's large build tree.
     shutil.rmtree(output)
     print(f"Retained release: {retained}", flush=True)

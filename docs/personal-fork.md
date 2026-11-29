@@ -41,11 +41,11 @@ Repository variables configure the host:
 | `IOS_DEVICE_UDID` | Registered phone required in the existing profile |
 | `IOS_PROFILE_UUID` | Existing wildcard development profile UUID |
 | `OTA_BASE_URL` | Private HTTPS installer origin |
-| `OTA_SSH_HOST` | Existing Mac-to-VM deployment SSH account |
 
-The installer is [Remux OTA](https://jays-vm.tailade3f5.ts.net:8473/latest/).
+The installer is [Remux OTA](https://jays-mac-mini.tailade3f5.ts.net:8473/latest/).
 Open it in Safari while connected to Tailscale. The signed IPA and manifest live
-under immutable build-number directories in `/mnt/b2/remux-ios-ota` on the VM.
+under immutable build-number directories in `/Volumes/T4/ota/remux-ios-ota` on the Mac mini,
+which is also the release runner.
 The publisher checks the served IPA's SHA-256 before exposing the latest page.
 The latest manifest also points to the immutable IPA, keeping upgrades coherent.
 Private signing receipts and packages are retained under `~/.local/share/remux/releases/` on

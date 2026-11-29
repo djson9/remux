@@ -1,32 +1,23 @@
 #!/usr/bin/env python3
-"""Publish an already verified package on the VM, exposing the installer last."""
+"""Publish an already verified package to the Mac mini T4 drive, exposing the installer last."""
 import argparse
 import hashlib
 import json
 import re
 import shutil
-import subprocess
-import time
 from pathlib import Path
 from urllib.request import urlopen
 
 
-def flush():
-    time.sleep(6)
-    for _ in range(90):
-        status = subprocess.check_output(["systemctl", "show", "b2-mount.service", "--property=StatusText", "--value"], text=True)
-        if "to upload 0, uploading 0" in status:
-            return
-        time.sleep(2)
-    raise RuntimeError("B2 writeback did not finish")
+OTA_DIRECTORY = Path("/Volumes/T4/ota/remux-ios-ota")
 
 
 def publish(package, destination, base_url):
     package, destination = Path(package), Path(destination)
-    if str(destination) != "/mnt/b2/remux-ios-ota":
+    if destination != OTA_DIRECTORY:
         raise ValueError("Unexpected OTA destination")
-    subprocess.run(["systemctl", "is-active", "--quiet", "b2-mount.service"], check=True)
-    subprocess.run(["mountpoint", "-q", "/mnt/b2"], check=True)
+    if not destination.parent.is_dir():
+        raise ValueError("T4 OTA directory is not mounted")
     metadata = json.loads((package / "release-metadata.json").read_text())
     build = metadata["buildNumber"]
     if not re.fullmatch(r"[1-9][0-9]*", build):
@@ -43,7 +34,6 @@ def publish(package, destination, base_url):
     version.mkdir(parents=True, exist_ok=True)
     for name in ("Remux.ipa", "manifest.plist", "release-metadata.json", "signing-result.json", "index.html"):
         shutil.copyfile(package / name, version / name)
-        flush()
     # Verify the bytes delivered to the phone before changing the latest page.
     with urlopen(metadata["ipaUrl"], timeout=120) as response:
         served_digest = hashlib.sha256(response.read()).hexdigest()
@@ -53,9 +43,7 @@ def publish(package, destination, base_url):
     latest.mkdir(exist_ok=True)
     for name in ("manifest.plist", "release-metadata.json", "index.html"):
         shutil.copyfile(package / name, latest / name)
-        flush()
     shutil.copyfile(package / "index.html", destination / "index.html")
-    flush()
     with urlopen(base_url.rstrip('/') + "/latest/release-metadata.json", timeout=60) as response:
         if json.load(response) != metadata:
             raise ValueError("Published latest metadata mismatch")

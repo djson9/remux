@@ -43,6 +43,28 @@ jobs:
           echo "$HOME/.rbenv/versions/3.2.2/bin" >> "$GITHUB_PATH"
           test -d "$DEVELOPER_DIR"
 
+      - name: Install the pinned XcodeGen
+        env:
+          XCODEGEN_VERSION: 2.46.0
+          XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip_path="${RUNNER_TEMP}/xcodegen.zip"
+          curl --fail --location --silent --show-error --output "${zip_path}" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+
+          actual_sha256="$(shasum -a 256 "${zip_path}" | awk '{print $1}')"
+          if [[ "${actual_sha256}" != "${XCODEGEN_SHA256}" ]]; then
+            printf 'Checksum mismatch for XcodeGen %s.\n  expected: %s\n  actual:   %s\n' \
+              "${XCODEGEN_VERSION}" "${XCODEGEN_SHA256}" "${actual_sha256}" >&2
+            exit 1
+          fi
+
+          ditto -x -k "${zip_path}" "${RUNNER_TEMP}"
+          printf '%s\n' "${RUNNER_TEMP}/xcodegen/bin" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/xcodegen/bin/xcodegen" --version
+
       - name: Fetch and verify GhosttyKit
         run: |
           scripts/fetch_ghosttykit.sh

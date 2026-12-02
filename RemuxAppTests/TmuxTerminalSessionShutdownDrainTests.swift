@@ -211,6 +211,62 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         await session.shutdown()
     }
 
+    func testSelectionPreparesFirstFrameBeforeViewAttachment() async throws {
+        let fixture = try await makeNativeFixture(attach: false)
+        defer { fixture.window.isHidden = true }
+        let renderer = fixture.surface.renderer
+        renderer.setPresented(false)
+        renderer.suppressFirstPublicationForTesting = true
+
+        fixture.session.prepareForPaneSelection(paneID: 0)
+        XCTAssertEqual(renderer.presentation, .awaitingFrame)
+        XCTAssertNil(renderer.inputControlSurface)
+        XCTAssertNil(renderer.view.window)
+
+        renderer.suppressFirstPublicationForTesting = false
+        _ = renderer.managedSurface?.controlSurface.requestFrame()
+        try await waitUntil { renderer.presentation == .ready }
+        XCTAssertNil(renderer.view.window, "the native frame must be prepared off screen")
+        XCTAssertNotNil(renderer.inputControlSurface)
+        await fixture.session.shutdown()
+    }
+
+    func testSelectionReusesPublishedFrameAcrossWindowAttachment() async throws {
+        let fixture = try await makeNativeFixture()
+        defer { fixture.window.isHidden = true }
+        let renderer = fixture.surface.renderer
+        let surface = renderer.rawSurface
+        renderer.setPresented(false)
+        renderer.view.removeFromSuperview()
+        XCTAssertEqual(renderer.presentation, .pending)
+
+        fixture.session.prepareForPaneSelection(paneID: 0)
+        XCTAssertEqual(renderer.presentation, .ready, "a warm pane must not wait for another UI update")
+        XCTAssertEqual(renderer.rawSurface, surface)
+        renderer.setPresented(true)
+        XCTAssertEqual(renderer.presentation, .ready, "confirmation before attachment must preserve readiness")
+        fixture.window.rootViewController?.view.addSubview(renderer.view)
+        await drain(fixture.session.controller)
+        XCTAssertEqual(renderer.presentation, .ready)
+        renderer.setPresented(false)
+        renderer.view.removeFromSuperview()
+        XCTAssertEqual(renderer.presentation, .pending, "preparation ends when the view is presented")
+        await fixture.session.shutdown()
+    }
+
+    func testSelectionPreparationDoesNotEraseRendererFailure() async throws {
+        let fixture = try await makeNativeFixture(attach: false)
+        defer { fixture.window.isHidden = true }
+        let renderer = fixture.surface.renderer
+        renderer.setPresented(false)
+        renderer.failPresentation(message: "test failure")
+        let failed = renderer.presentation
+        fixture.session.prepareForPaneSelection(paneID: 0)
+        XCTAssertEqual(renderer.presentation, failed)
+        XCTAssertNil(renderer.inputControlSurface)
+        await fixture.session.shutdown()
+    }
+
     func testInitialFrameTimeoutIsRepairableAndCannotBeErasedByLatePublication() async throws {
         let fixture = try await makeNativeFixture(attach: false)
         defer { fixture.window.isHidden = true }
@@ -230,6 +286,36 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         await fixture.session.shutdown()
     }
 
+    func testReplacedRendererKeepsThePanesKeyEncoding() async throws {
+        let fixture = try await makeNativeFixture()
+        defer { fixture.window.isHidden = true }
+        let written = CommandRecorder()
+        fixture.session.controller.setOutboundSink { written.append($0) }
+        func ctrlEscape() async throws -> String? {
+            _ = written.take()
+            let managed = try XCTUnwrap(fixture.surface.renderer.managedSurface)
+            XCTAssertTrue(managed.sendKeyEvent(GhosttySurfaceKeyEvent(keyCode: .escape, mods: [.ctrl])).isAccepted)
+            for _ in 0..<100 {
+                await drain(fixture.session.controller)
+                if let keys = written.take().first(where: { $0.hasPrefix("send-keys") }) { return keys }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return nil
+        }
+        // A pane that asked for no keyboard mode gets a plain Escape, before and after its renderer is replaced.
+        let beforeReplacement = try await ctrlEscape()
+        XCTAssertEqual(beforeReplacement, "send-keys -H -t %0 1b")
+        var results: [TerminalPaneRenderer.RendererReplacementResult] = []
+        fixture.surface.replaceRenderer(
+            baseConfig: fixture.runtime.makeTmuxBaseSurfaceConfig(),
+            metrics: fixture.metrics, theme: .remuxDark
+        ) { results.append($0) }
+        try await waitUntil { results == [.replaced] && fixture.surface.renderer.presentation == .ready }
+        let afterReplacement = try await ctrlEscape()
+        XCTAssertEqual(afterReplacement, "send-keys -H -t %0 1b")
+        await fixture.session.shutdown()
+    }
+
     func testReplacementUsesResizeArrivingDuringNativeUnregister() async throws {
         let fixture = try await makeNativeFixture()
         defer { fixture.window.isHidden = true }
@@ -242,10 +328,15 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         // Unregister acknowledgement is dispatched asynchronously. This update
         // arrives before installation, without relying on a timing sleep.
         XCTAssertTrue(fixture.surface.renderer.updateDisplay(metrics: resized))
-        try await waitUntil { !results.isEmpty }
-        XCTAssertEqual(results, [.replaced])
+        // The replacement is installed at that size before tmux's grid follows, which then lets it draw.
+        try await waitUntil { fixture.surface.renderer.isAwaitingReplacementFrameForTesting }
         XCTAssertEqual(fixture.surface.renderer.managedSurface?.controlSurface.currentSize().width_px, resized.pixelWidth)
         XCTAssertEqual(fixture.surface.renderer.managedSurface?.controlSurface.currentSize().height_px, resized.pixelHeight)
+        await tmuxResizesThePaneTo80x30(in: fixture.session)
+        // The fixture answers no recapture, so nothing else wakes the renderer once the grid fits.
+        XCTAssertTrue(try XCTUnwrap(fixture.surface.renderer.managedSurface).controlSurface.requestFrame())
+        try await waitUntil { !results.isEmpty }
+        XCTAssertEqual(results, [.replaced])
         XCTAssertEqual(fixture.surface.renderer.presentation, .ready)
         await fixture.session.shutdown()
     }
@@ -263,6 +354,7 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(fixture.surface.renderer.managedSurface).rendererIsAvailable)
         let resized = try XCTUnwrap(fixture.measurement.displayMetrics(columns: 80, rows: 30))
         XCTAssertTrue(fixture.surface.renderer.updateDisplay(metrics: resized))
+        await tmuxResizesThePaneTo80x30(in: fixture.session)
         fixture.surface.renderer.suppressReplacementPublicationForTesting = false
         XCTAssertTrue(try XCTUnwrap(fixture.surface.renderer.managedSurface).controlSurface.requestFrame())
         try await waitUntil { !results.isEmpty }
@@ -296,7 +388,7 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         fixture.surface.renderer.setSceneActive(true)
         try await Task.sleep(for: .milliseconds(2100))
         XCTAssertTrue(results.isEmpty, "an unselected window must not consume the first-frame deadline")
-        XCTAssertEqual(fixture.surface.renderer.presentation, .pending)
+        XCTAssertEqual(fixture.surface.renderer.presentation, .awaitingFrame)
         fixture.surface.renderer.suppressReplacementPublicationForTesting = false
         fixture.surface.renderer.setPresented(true)
         try await waitUntil { !results.isEmpty }
@@ -358,8 +450,8 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         fixture.surface.renderer.setPresented(false)
         let managed = try XCTUnwrap(fixture.surface.renderer.managedSurface)
         XCTAssertFalse(managed.rendererIsAvailable)
-        let preview = await fixture.surface.renderer.capturePickerPreview(
-            columns: 83, rows: 44, budget: .init(width: 200, height: 120)
+        let preview = await fixture.surface.renderer.capturePickerFrame(
+            columns: 83, rows: 44, sourceRect: CGRect(x: 0, y: 0, width: 200, height: 120)
         )
         XCTAssertNotNil(preview)
         XCTAssertEqual(fixture.surface.renderer.presentation, .pending)
@@ -367,17 +459,27 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         await fixture.session.shutdown()
     }
 
+    /// A session the root doesn't show keeps its pane live but draws nothing; showing it draws the
+    /// active pane.
+    func testASessionThatIsNotShownDrawsNoPane() async throws {
+        let fixture = try await makeNativeFixture(attach: false)
+        defer { fixture.window.isHidden = true }
+        fixture.session.setSelected(false)
+        fixture.window.rootViewController?.view.addSubview(fixture.surface.renderer.view)
+        fixture.window.isHidden = false
+
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(fixture.surface.renderer.presentation, .awaitingFrame)
+        XCTAssertEqual(fixture.session.presentation(for: 0), .awaitingFrame)
+
+        fixture.session.setSelected(true)
+        try await waitUntil { fixture.surface.renderer.presentation == .ready }
+        await fixture.session.shutdown()
+    }
+
     func testDelayedInitialCreationAppliesCurrentViewportAndThemeBeforeReady() async throws {
         let fixture = try await makeDelayedNativeFixture()
-        let latest = TmuxSessionController.TopologySnapshot(
-            sessionName: "main",
-            windows: [.init(id: 0, name: "test", active: true, zoomed: false,
-                            width: 80, height: 30, activePaneID: 0)],
-            panes: [.init(id: 0, windowID: 0, x: 0, y: 0, width: 80, height: 30,
-                          currentCommand: "", currentPath: "", phase: .live)],
-            activeWindowID: 0
-        )
-        fixture.session.handleTopology(latest)
+        await tmuxResizesThePaneTo80x30(in: fixture.session)
         fixture.theme.value = .remuxLight
         fixture.deliver()
         let admitted = try XCTUnwrap(fixture.session.surfacesByPaneID[0])
@@ -418,8 +520,113 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         XCTAssertTrue(fixture.session.creatingPaneIDsForTesting.isEmpty)
     }
 
+    /// Ghostty requires the app to outlive every surface, and the screen model frees the app once the
+    /// session's shutdown returns, so the shutdown waits until a renderer it turned away after it
+    /// began is freed.
+    func testShutdownWaitsForARendererRejectedAfterItBegan() async throws {
+        let gate = CloseGate()
+        let fixture = try await makeDelayedNativeFixture(closeGate: gate)
+        let shutdown = Task {
+            await fixture.session.shutdown()
+            gate.record("shut down")
+        }
+        await drain(fixture.session.controller)
+        fixture.deliver()
+        try await waitUntil { gate.heldCount == 1 }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(gate.log, [], "the shutdown returned before the rejected renderer was freed")
+
+        gate.release()
+        await shutdown.value
+        XCTAssertEqual(gate.log, ["closed", "shut down"])
+        XCTAssertNil(fixture.surface.renderer.rawSurface)
+    }
+
+    /// A renderer still closing because its pane left is freed before the shutdown returns.
+    func testShutdownWaitsForTheRendererOfAPaneThatLeft() async throws {
+        let gate = CloseGate()
+        let fixture = try await makeNativeFixture(attach: false, closeGate: gate)
+        fixture.session.handlePaneRemovedForTesting(0)
+        try await waitUntil { gate.heldCount == 1 }
+        let shutdown = Task {
+            await fixture.session.shutdown()
+            gate.record("shut down")
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(gate.log, [], "the shutdown returned before the pane's renderer was freed")
+
+        gate.release()
+        await shutdown.value
+        XCTAssertEqual(gate.log, ["closed", "shut down"])
+        XCTAssertNil(fixture.surface.renderer.rawSurface)
+    }
+
     private final class ThemeBox {
         var value = TerminalTheme.remuxDark
+    }
+
+    /// Holds renderer unregistrations back until released, and logs each close as its surface is
+    /// about to be freed.
+    @MainActor
+    private final class CloseGate {
+        private(set) var log: [String] = []
+        private var holds = true
+        private var held: [() -> Void] = []
+
+        var heldCount: Int { held.count }
+
+        func record(_ event: String) {
+            log.append(event)
+        }
+
+        func pass(_ deliver: @escaping () -> Void) {
+            if holds { held.append(deliver) } else { deliver() }
+        }
+
+        func release() {
+            holds = false
+            let released = held
+            held.removeAll()
+            released.forEach { $0() }
+        }
+    }
+
+    /// The controller's fence, with its unregistration answers passed through a `CloseGate`.
+    @MainActor
+    private final class HeldCloseFence: TerminalPaneRendererFence {
+        private let base: any TerminalPaneRendererFence
+        private let gate: CloseGate
+
+        init(base: any TerminalPaneRendererFence, gate: CloseGate) {
+            self.base = base
+            self.gate = gate
+        }
+
+        func registerRenderer(
+            _ surface: ghostty_terminal_surface_t,
+            completion: @escaping @MainActor @Sendable (Result<Void, any Error>) -> Void
+        ) {
+            base.registerRenderer(surface, completion: completion)
+        }
+
+        func unregisterRenderer(
+            _ surface: ghostty_terminal_surface_t,
+            completion: @escaping @MainActor @Sendable () -> Void
+        ) {
+            base.unregisterRenderer(surface) { [gate] in
+                gate.pass {
+                    gate.record("closed")
+                    completion()
+                }
+            }
+        }
+    }
+
+    private static func fence(
+        _ fence: any TerminalPaneRendererFence,
+        heldBy gate: CloseGate?
+    ) -> any TerminalPaneRendererFence {
+        gate.map { HeldCloseFence(base: fence, gate: $0) } ?? fence
     }
 
     private struct DelayedNativeFixture {
@@ -431,7 +638,7 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         let deliver: () -> Void
     }
 
-    private func makeDelayedNativeFixture() async throws -> DelayedNativeFixture {
+    private func makeDelayedNativeFixture(closeGate: CloseGate? = nil) async throws -> DelayedNativeFixture {
         let runtime = try GhosttyKitRuntime()
         let theme = ThemeBox()
         var created: TmuxPaneSurface?
@@ -444,7 +651,8 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
             createPaneSurface: { app, controller, terminal, config, metrics, paneTheme, failure, completion in
                 TmuxPaneSurface.create(
                     app: app, controller: controller, terminal: terminal, baseConfig: config,
-                    metrics: metrics, theme: paneTheme, onRendererFailure: failure
+                    metrics: metrics, theme: paneTheme, onRendererFailure: failure,
+                    wrapFence: { Self.fence($0, heldBy: closeGate) }
                 ) { result in
                     if case .success(let surface) = result { created = surface }
                     deliver = { completion(result) }
@@ -472,13 +680,24 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         let window: UIWindow
     }
 
-    private func makeNativeFixture(attach: Bool = true) async throws -> NativeFixture {
+    private func makeNativeFixture(
+        attach: Bool = true,
+        closeGate: CloseGate? = nil
+    ) async throws -> NativeFixture {
         let runtime = try GhosttyKitRuntime()
         let session = TmuxTerminalSession(
             app: runtime.appHandleForTesting,
             transport: DeterministicTmuxControlTransport(chunks: []),
             baseSurfaceConfig: { runtime.makeTmuxBaseSurfaceConfig() },
-            paneViewTheme: { .remuxDark }
+            paneViewTheme: { .remuxDark },
+            createPaneSurface: { app, controller, terminal, config, metrics, paneTheme, failure, completion in
+                TmuxPaneSurface.create(
+                    app: app, controller: controller, terminal: terminal, baseConfig: config,
+                    metrics: metrics, theme: paneTheme, onRendererFailure: failure,
+                    wrapFence: { Self.fence($0, heldBy: closeGate) },
+                    completion: completion
+                )
+            }
         )
         let measurement = try XCTUnwrap(runtime.measureTmuxViewportLayout(
             size: CGSize(width: 390, height: 600), scale: UIScreen.main.scale
@@ -516,6 +735,13 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         await drain(session.controller)
         let hydration = (5...9).map { "%begin \($0) \($0) 1\n%end \($0) \($0) 1\n" }.joined()
         session.controller.pump(Data(hydration.utf8))
+        for _ in 0..<3 { await drain(session.controller) }
+    }
+
+    /// tmux resizes the 83x44 pane to 80x30, as when another client resizes the window. The pane's terminal
+    /// follows the layout with the topology, and its renderer draws only once its view and that grid agree.
+    private func tmuxResizesThePaneTo80x30(in session: TmuxTerminalSession) async {
+        session.controller.pump(Data("%layout-change @0 a45d,80x30,0,0,0 a45d,80x30,0,0,0 *\n".utf8))
         for _ in 0..<3 { await drain(session.controller) }
     }
 
@@ -631,5 +857,22 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
             currentPath: "",
             phase: phase
         )
+    }
+}
+
+/// The command lines the controller wrote.
+private final class CommandRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var written = Data()
+
+    func append(_ data: Data) {
+        lock.withLock { written.append(data) }
+    }
+
+    func take() -> [String] {
+        lock.withLock {
+            defer { written.removeAll() }
+            return String(decoding: written, as: UTF8.self).split(separator: "\n").map(String.init)
+        }
     }
 }

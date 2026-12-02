@@ -10,7 +10,7 @@ settings:
     PRODUCT_BUNDLE_IDENTIFIER: com.davidjson.remux
     PRODUCT_NAME: Remux
     MARKETING_VERSION: 0.1.0
-    CURRENT_PROJECT_VERSION: 12
+    CURRENT_PROJECT_VERSION: 18
     SWIFT_VERSION: 6.0
     IPHONEOS_DEPLOYMENT_TARGET: 18.0
     TARGETED_DEVICE_FAMILY: 1
@@ -19,12 +19,9 @@ settings:
     OTHER_LDFLAGS:
       - -lc++
 packages:
-  FluidAudio:
-    url: https://github.com/FluidInference/FluidAudio.git
-    exactVersion: 0.15.5
   Citadel:
     url: https://github.com/h3nock/Citadel.git
-    revision: b3f200bf5e8cba9f5537b3643fe4d908b7fcd85c
+    revision: 5089c5e1952a829f4bc02354d74d5ceefd7af254
 targets:
   Remux:
     type: application
@@ -37,6 +34,8 @@ targets:
       - path: RemuxApp/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: RemuxApp/Resources/install_authorized_key.sh
+        buildPhase: resources
+      - path: RemuxApp/Resources/ThirdPartyNotices.txt
         buildPhase: resources
     settings:
       base:
@@ -52,20 +51,20 @@ targets:
       - framework: ../ghostty-remux-upstream-rebuild/macos/GhosttyKit.xcframework
         embed: false
       - package: Citadel
-      - package: FluidAudio
     info:
       path: RemuxApp/Info.plist
       properties:
         CFBundleDisplayName: Remux Dev
         CFBundleURLTypes:
-          - CFBundleURLName: com.davidjson.remux.voice
+          - CFBundleURLName: com.davidjson.remux.pane
             CFBundleURLSchemes:
               - remuxdev
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
-        NSMicrophoneUsageDescription: Remux Dev uses the microphone so you can dictate messages.
-        NSSpeechRecognitionUsageDescription: Remux Dev uses on-device speech recognition to turn your dictation into text.
+        NSCameraUsageDescription: Remux uses the camera so you can attach a photo you take.
+        NSMicrophoneUsageDescription: Remux uses the microphone so you can dictate messages.
+        NSSpeechRecognitionUsageDescription: Remux uses on-device speech recognition to turn your dictation into text.
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UISupportedInterfaceOrientations:
@@ -116,6 +115,7 @@ schemes:
       targets:
         Remux: all
         RemuxTests: [test]
+        RemuxUITests: [test]
     test:
       targets:
         - RemuxTests

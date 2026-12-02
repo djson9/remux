@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import SwiftUI
 import UIKit
@@ -5,24 +6,27 @@ import CoreTransferable
 import GhosttyKit
 import PhotosUI
 import UniformTypeIdentifiers
+import GameController
 
 struct GhosttySurfaceScreenPresentation: Equatable {
     let workspaceID: SavedWorkspace.ID
-    let serverID: SavedServer.ID
+    var serverID: SavedServer.ID? = nil
     let sessionName: String
+    let serverName: String
     let terminalTheme: TerminalTheme
     let toolbarKeys: TerminalToolbarKeys
-    let showKeyboardOnTerminalTap: Bool
     let loadingTitle: String
 }
 
 struct GhosttyAttachmentInputOwnerProjection: Equatable {
+    let isCameraPresented: Bool
     let isPhotosPickerPresented: Bool
     let isFileImporterPresented: Bool
     let isPreviewPresented: Bool
 
     var isTransientInputOwnerPresented: Bool {
-        isPhotosPickerPresented
+        isCameraPresented
+            || isPhotosPickerPresented
             || isFileImporterPresented
             || isPreviewPresented
     }
@@ -71,8 +75,18 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
     private let shortcutStore: ShortcutStore
     @State private var inputCoordinator = GhosttyTerminalInputCoordinator()
     @State private var terminalInputController = GhosttyTerminalInputController()
+    /// The toolbar key page on show, kept while the keyboard, composer or find bar come and go.
+    @State private var toolbarKeyPage = 0
     @State private var keyboardResponderHandoff = GhosttyKeyboardResponderHandoff()
     @State private var selectionSheet: GhosttySurfaceSelectionSheet?
+    @State private var isFindPresented = false
+    @State private var findQuery = ""
+    @State private var findWantsKeyboard = false
+    @State private var findSurfaceID: UUID?
+    @State private var isReadingAfterFind = false
+    /// The group whose windows the window sheet lists, when the backend groups them; nil is the group on
+    /// screen.
+    @State private var shownWindowGroupID: UUID?
     @State private var bottomChromeReservation = GhosttyBottomChromeReservation()
     @State private var softwareKeyboardOverlapHeight: CGFloat = 0
     @State private var lastSoftwareKeyboardOverlapHeight: CGFloat = 0
@@ -82,10 +96,10 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
     @State private var keyboardViewportTransitionCoordinator = GhosttyKeyboardViewportTransitionCoordinator()
     @State private var topologyActionInputRefocusCoordinator = GhosttyTopologyActionInputRefocusCoordinator()
     @State private var trackpadDriver = GhosttyKeyboardCursorTrackpadDriver()
-    @State private var trackpadFeedback = GhosttyKeyboardCursorTrackpad.FeedbackState.hidden
     @State private var isShortcutPalettePresented = false
     @State private var isShortcutsSettingsPresented = false
     @State private var shortcutEditorRequest: ShortcutEditorRequest?
+    @State private var isAttachmentCameraPresented = false
     @State private var isAttachmentPhotosPickerPresented = false
     @State private var isAttachmentFileImporterPresented = false
     @State private var attachmentPhotoSelections: [PhotosPickerItem] = []
@@ -97,15 +111,18 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
 #endif
 
     private let onReconnect: () -> Void
+    private let onCloseSession: () -> Void
+    private let onRestartSession: () -> Void
     private let onShowSessions: () -> Void
     private let onShowLibrary: () -> Void
+    /// What the Home button says of the agents waiting out of sight, read when the toolbar is drawn.
+    private let waitingAgentStatus: () -> TerminalAgentStatus?
     private let onUpdateCredentials: () -> Void
     private let onEditServer: () -> Void
     private let onTrustHostKey: () -> Void
     private let attachmentTransferServiceFactory: @Sendable () -> any GhosttyAttachmentTransferService
     private let onPreviewSelection: ((UUID, TerminalPreviewCandidate) -> Void)?
     private static var maxAttachmentPhotoSelectionCount: Int { 10 }
-    private static var tmuxPrefixFlushDelay: Duration { .milliseconds(750) }
 
     init(
         model: Model,
@@ -117,8 +134,11 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         attachmentTransferServiceFactory: @escaping @Sendable () -> any GhosttyAttachmentTransferService,
         onPreviewSelection: ((UUID, TerminalPreviewCandidate) -> Void)? = nil,
         onReconnect: @escaping () -> Void,
+        onCloseSession: @escaping () -> Void,
+        onRestartSession: @escaping () -> Void,
         onShowSessions: @escaping () -> Void,
         onShowLibrary: @escaping () -> Void,
+        waitingAgentStatus: @escaping () -> TerminalAgentStatus? = { nil },
         onUpdateCredentials: @escaping () -> Void,
         onEditServer: @escaping () -> Void,
         onTrustHostKey: @escaping () -> Void
@@ -132,8 +152,11 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         self.attachmentTransferServiceFactory = attachmentTransferServiceFactory
         self.onPreviewSelection = onPreviewSelection
         self.onReconnect = onReconnect
+        self.onCloseSession = onCloseSession
+        self.onRestartSession = onRestartSession
         self.onShowSessions = onShowSessions
         self.onShowLibrary = onShowLibrary
+        self.waitingAgentStatus = waitingAgentStatus
         self.onUpdateCredentials = onUpdateCredentials
         self.onEditServer = onEditServer
         self.onTrustHostKey = onTrustHostKey
@@ -192,16 +215,26 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
 #if DEBUG
         let _ = GhosttySurfaceScreenPerfProbe.recordBodyEval()
 #endif
+        // The terminal's size comes from the screen as if no keyboard were up: the keyboard, like the composer,
+        // covers the bottom of the terminal, which slides up to keep its cursor in view, instead of resizing it.
+        Color.clear
+            .background {
+                GeometryReader { container in
+                    Color.clear.preference(key: GhosttyTerminalContainerSizePreferenceKey.self, value: container.size)
+                }
+                .ignoresSafeArea(.keyboard, edges: .bottom)
+            }
+            .overlayPreferenceValue(GhosttyTerminalContainerSizePreferenceKey.self) { containerSize in
+                terminalScreen(containerSize: containerSize)
+            }
+    }
+
+    private func terminalScreen(containerSize: CGSize) -> some View {
         GeometryReader { screenProxy in
             let renderedKeyboardMode = inputCoordinator.keyboardMode
-            let chrome = GhosttyPhoneChromeLayout(
-                screenSize: screenProxy.size
-            )
-            let bottomChromeFallbackHeight = GhosttyKeyboardChromeSizing.baselineHeight
-                + 4
-                + chrome.bottomPadding
+            let chrome = GhosttyPhoneChromeLayout(screenSize: containerSize)
             let bottomChromeHeight = bottomChromeReservation.layoutHeight(
-                fallback: bottomChromeFallbackHeight
+                fallback: chrome.restingBottomChromeHeight
             )
             let screenProjection = model.terminalScreenPresentationProjection
             let readiness = screenProjection.readiness
@@ -211,6 +244,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 keyboardMode: inputCoordinator.keyboardMode,
                 keyboardOwner: inputCoordinator.keyboardOwner,
                 isInputAvailable: interactionProjection.isInputAvailable,
+                isKeyboardFocusAvailable: TerminalReadinessProjector.isKeyboardFocusAvailable(readiness),
                 isTransientInputOwnerPresented: isTransientInputOwnerPresented
             )
             let paneSelectionSheetTopologyProjection = model.paneSelectionSheetTopologyProjection(
@@ -222,10 +256,27 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                     .ignoresSafeArea(.all, edges: .all)
 
                 GeometryReader { proxy in
-                    let liveTerminalViewportSize = GhosttyTerminalViewportCoordinator.normalized(proxy.size)
+                    // The area shown, above the toolbar, the composer and the keyboard.
+                    let terminalAreaSize = GhosttyTerminalViewportCoordinator.normalized(proxy.size)
+                    let liveTerminalViewportSize = GhosttyTerminalViewportCoordinator.normalized(
+                        CGSize(
+                            width: containerSize.width,
+                            height: containerSize.height - chrome.restingBottomChromeHeight
+                        )
+                    )
                     let terminalViewportSize = terminalViewportCoordinator.effectiveSize(
                         liveSize: liveTerminalViewportSize
                     )
+                    // While the terminal itself holds the software keyboard, the area above it, for a
+                    // backend that resizes a full-screen program to it (slide-then-swap).
+                    let keyboardViewportRequest: GhosttyKeyboardViewportRequest? =
+                        isSelected && scenePhase != .background
+                        && inputCoordinator.keyboardOwner == .terminal
+                        && inputCoordinator.isSoftwareKeyboardVisible
+                        && softwareKeyboardOverlapHeight > 0
+                        && selectionSheet == nil && !isFindPresented
+                        ? GhosttyKeyboardViewportRequest(size: terminalAreaSize, scale: displayScale)
+                        : nil
                     let viewportTraceContext = GhosttyTerminalViewportTraceLayoutContext(
                         screenSize: screenProxy.size,
                         safeAreaInsets: screenProxy.safeAreaInsets,
@@ -245,15 +296,20 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                         GhosttyCompositeViewportView(
                             surfaceLookup: model.terminalManagedSurfaceLookup,
                             projection: screenProjection.viewport,
+                            canvasSize: terminalViewportSize,
+                            onScrollBack: handleScrollBack,
                             terminalTheme: presentation.terminalTheme,
                             trackpadDriver: trackpadDriver,
                             onSurfaceTap: handleSurfaceTap,
                             onPreviewSelection: onPreviewSelection,
                             onWindowSwipe: handleWindowSwipe,
                             sendKeyEventToSurface: { event, surfaceID in
-                                model.sendKeyEvent(event, to: surfaceID).isAccepted
+                                // The terminal trackpad steers the cursor, so a draft is finished first.
+                                guard keyboardResponderHandoff.resolveTerminalComposition(
+                                    for: .finish(preservingModifiers: true)
+                                ) != .refused else { return false }
+                                return model.sendKeyEvent(event, to: surfaceID).isAccepted
                             },
-                            onTrackpadFeedbackChange: { trackpadFeedback = $0 },
                             isMouseCaptured: { surfaceID in
                                 model.isMouseCaptured(for: surfaceID)
                             },
@@ -265,11 +321,19 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                             },
                             submitMouseScroll: { surfaceID, event in
                                 model.sendMouseScroll(to: surfaceID, event)
-                            }
+                            },
+                            selectionSource: GhosttyTerminalSelectionSource(
+                                readText: { surfaceID, reportResult in
+                                    await model.selectedText(in: surfaceID, reportResult: reportResult)
+                                },
+                                completeLink: { surfaceID, point, selected in
+                                    await model.completeLinkSelection(in: surfaceID, at: point, selected: selected)
+                                }
+                            )
                         )
                             .frame(
-                                width: terminalViewportSize.width,
-                                height: terminalViewportSize.height,
+                                width: terminalAreaSize.width,
+                                height: terminalAreaSize.height,
                                 alignment: .topLeading
                             )
                             .background(presentation.terminalTheme.terminalSurfaceBackground)
@@ -281,10 +345,19 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                             responderHandoff: keyboardResponderHandoff,
                             trackpadDriver: trackpadDriver,
                             keyboardAppearance: presentation.terminalTheme.terminalKeyboardAppearance,
-                            sendText: sendTerminalText,
+                            inputSurface: {
+                                model.focusedInputSurfaceID.flatMap {
+                                    model.terminalManagedSurfaceLookup.managedSurface(for: $0)
+                                }
+                            },
+                            sendText: { sendTerminalText($0) },
+                            sendFinishedText: { sendTerminalText($0, appliesModifiers: false) },
                             sendPaste: sendTerminalPaste,
-                            sendKeyEvent: sendTerminalKeyEvent,
-                            onTrackpadFeedbackChange: { trackpadFeedback = $0 },
+                            sendKeyEvent: { sendTerminalKeyEvent($0) },
+                            // Moving the cursor isn't the next key: an armed modifier waits for the key that is, as
+                            // the iOS keyboard keeps a tapped Shift through the same drag.
+                            sendCursorKeyEvent: { sendTerminalKeyEvent($0, appliesModifiers: false) },
+                            isModifierArmed: { !terminalInputController.armedModifiers.isEmpty },
                             onFirstResponderChange: { isTerminalResponderFirstResponder = $0 }
                         )
                         .frame(
@@ -319,6 +392,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
 
                             GhosttyKeyboardContinuityAccessibilityMarker(
                                 owner: inputCoordinator.keyboardOwner,
+                                isTerminalFirstResponder: isTerminalResponderFirstResponder,
                                 keyboardWillHideCount: uiTestKeyboardWillHideCount,
                                 liveViewportSize: liveTerminalViewportSize,
                                 effectiveViewportSize: terminalViewportSize,
@@ -337,17 +411,19 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                         GhosttySurfaceStatusOverlay(
                             projection: screenProjection.statusOverlay,
                             loadingTitle: presentation.loadingTitle,
+                            sessionName: presentation.sessionName,
+                            serverName: presentation.serverName,
                             onReconnect: onReconnect,
+                            onCloseSession: onCloseSession,
+                            onRestartSession: onRestartSession,
                             onUpdateCredentials: onUpdateCredentials,
                             onEditServer: onEditServer,
                             onCancel: onShowLibrary,
                             onTrustHostKey: onTrustHostKey
                         )
                     }
-                    .overlay(alignment: .topTrailing) {
-                        GhosttyKeyboardCursorTrackpadHUD(state: trackpadFeedback)
-                            .padding(.top, 12)
-                            .padding(.trailing, 12)
+                    .overlay {
+                        GhosttyKeyboardCursorTrackpadStick(feedback: trackpadDriver.feedback)
                     }
                     .onAppear {
                         traceTerminalViewportSnapshot(
@@ -356,7 +432,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                             effectiveSize: terminalViewportSize,
                             context: viewportTraceContext
                         )
-                        if isTerminalCovered {
+                        if isTerminalInputCovered {
                             updateTerminalCoverPresentation(
                                 isCovered: true,
                                 liveSize: liveTerminalViewportSize
@@ -367,6 +443,9 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                             context: viewportTraceContext
                         )
                     }
+                    .onChange(of: keyboardViewportRequest, initial: true) { _, request in
+                        model.updateKeyboardViewport(request)
+                    }
                     .onChange(of: liveTerminalViewportSize) { _, newValue in
                         updateTerminalViewportLiveSize(
                             newValue,
@@ -374,7 +453,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                         )
                         finishTerminalCoverRestorationIfSettled(liveSize: newValue)
                     }
-                    .onChange(of: isTerminalCovered) { _, isCovered in
+                    .onChange(of: isTerminalInputCovered) { _, isCovered in
                         updateTerminalCoverPresentation(
                             isCovered: isCovered,
                             liveSize: liveTerminalViewportSize
@@ -423,34 +502,48 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 Color.clear
                     .frame(height: bottomChromeHeight)
                     .overlay(alignment: .bottom) {
-                        GhosttyKeyboardChrome(
-                            keyboardMode: renderedKeyboardMode,
-                            isEnabled: interactionProjection.isInputAvailable,
-                            isInteractionLocked: composer.isSubmitting,
-                            isCompact: chrome.isCompact,
-                            isControlArmed: terminalInputController.isControlArmed,
-                            toolbarKeys: presentation.toolbarKeys,
-                            topLevelNoun: model.topLevelNoun,
-                            selectedWindowIndex: interactionProjection.selectedWindowIndex,
-                            windowCount: interactionProjection.windowCount,
-                            paneCount: interactionProjection.paneCount,
-                            isComposerPresented: isActiveComposerPresented,
-                            onShowSessions: onShowSessions,
-                            onShowLibrary: onShowLibrary,
-                            onShowWindows: {
-                                showWindows(availableSize: screenProxy.size)
-                            },
-                            onShowPanes: showPanes,
-                            onOpenComposer: openComposer,
-                            onToggleKeyboard: toggleKeyboardChrome,
-                            onToggleControl: toggleControlModifier,
-                            onShowShortcuts: showShortcutPalette,
-                            sendKey: sendTerminalKeyEvent
-                        ) {
-                            selectedComposerBar()
+                        Group {
+                            if isFindPresented {
+                                TerminalFindBar(query: $findQuery, wantsKeyboard: $findWantsKeyboard,
+                                    presentation: model.paneFindPresentation ?? TerminalFindPresentation(),
+                                    onQuery: model.updateFind, onNavigate: model.navigateFind, onClose: closeFind)
+                                    .frame(height: GhosttyKeyboardChromeSizing.baselineHeight)
+                            } else {
+                                GhosttyKeyboardChrome(
+                                    keyboardMode: renderedKeyboardMode,
+                                    isEnabled: interactionProjection.isInputAvailable,
+                                    isInteractionLocked: composer.isSubmitting,
+                                    isCompact: chrome.isCompact,
+                                    armedModifiers: terminalInputController.armedModifiers,
+                                    toolbarKeys: presentation.toolbarKeys,
+                                    toolbarKeyPage: $toolbarKeyPage,
+                                    isOnScreen: isSelected && !isTerminalCovered,
+                                    topLevelNoun: model.topLevelNoun,
+                                    selectedWindowIndex: interactionProjection.selectedWindowIndex,
+                                    windowCount: interactionProjection.windowCount,
+                                    paneCount: interactionProjection.paneCount,
+                                    isNavigationHeldByPopup: screenProjection.viewport.popup != nil,
+                                    isComposerPresented: isActiveComposerPresented,
+                                    onShowSessions: onShowSessions,
+                                    onShowLibrary: onShowLibrary,
+                                    waitingAgentStatus: waitingAgentStatus,
+                                    onShowWindows: {
+                                        showWindows()
+                                    },
+                                    onShowPanes: showPanes,
+                                    onOpenComposer: openComposer,
+                                    onToggleKeyboard: toggleKeyboardChrome,
+                                    onToggleModifier: toggleModifier,
+                                    onShowShortcuts: showShortcutPalette,
+                                    sendKey: performToolbarKey,
+                                    sendText: performToolbarText,
+                                    composerContent: { selectedComposerBar() },
+                                    allowsTerminalKeys: !isReadingAfterFind
+                                )
+                            }
                         }
                         .padding(.horizontal, chrome.surfaceHorizontalPadding)
-                        .padding(.top, 4)
+                        .padding(.top, GhosttyPhoneChromeLayout.topPadding)
                         .padding(.bottom, chrome.bottomPadding)
                         .frame(maxWidth: .infinity, alignment: .bottom)
                         .background {
@@ -485,7 +578,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { notification in
                 guard shouldHandleTerminalKeyboardNotification else { return }
 #if DEBUG
-                if ProcessInfo.processInfo.environment["REMUX_UI_TESTING"] == "1" {
+                if GhosttySurfaceScreenPerfProbe.isEnabled {
                     uiTestKeyboardWillHideCount += 1
                 }
 #endif
@@ -502,16 +595,27 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 GhosttyRuntimeTrace.perf("kbd.didHide")
                 completeKeyboardDidHide()
             }
-            .sheet(item: selectionSheetBinding) { sheet in
+            .sheet(item: selectionSheetBinding, onDismiss: {
+                if isFindPresented { findWantsKeyboard = true }
+            }) { sheet in
                 let windowLayout = PanePreviewLayout.windowMetrics(
                     availableSize: screenProxy.size
                 )
                 let navigationBarHeight = TerminalSelectionSheetLayout.nativeNavigationBarHeight(
                     width: screenProxy.size.width
                 )
+                let windowProjection: GhosttyWindowSelectionSheetRenderProjection? = if case .windows = sheet {
+                    model.windowSelectionSheetRenderProjection(group: shownWindowGroupID)
+                } else {
+                    nil
+                }
+                let headerHeight = windowProjection?.grouping == nil
+                    ? TerminalSelectionSheetLayout.contextHeight
+                    : TerminalSelectionSheetLayout.groupPickerHeight
                 let maximumContentHeight = TerminalSelectionSheetLayout.maximumContentHeight(
                     availableHeight: screenProxy.size.height,
-                    navigationBarHeight: navigationBarHeight
+                    navigationBarHeight: navigationBarHeight,
+                    headerHeight: headerHeight
                 )
                 let paneTopologySize = PaneTopologyLayout.size(
                     availableWidth: TerminalSelectionSheetLayout.contentWidth(
@@ -521,48 +625,50 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 )
                 let contentHeight = selectionSheetContentHeight(
                     for: sheet,
+                    windowProjection: windowProjection,
                     windowLayout: windowLayout,
                     paneTopologySize: paneTopologySize,
                     maximumContentHeight: maximumContentHeight
                 )
+                let gridPresentation = selectionSheetGridPresentation(
+                    sheet,
+                    windowProjection: windowProjection,
+                    windowLayout: windowLayout,
+                    contentHeight: contentHeight
+                )
                 selectionSheetContent(
                     sheet,
+                    windowProjection: windowProjection,
                     windowLayout: windowLayout,
                     paneTopologySize: paneTopologySize,
                     contentHeight: contentHeight
                 )
                     .presentationDetents(
-                        [.height(TerminalSelectionSheetLayout.sheetHeight(
-                            contentHeight: contentHeight,
-                            navigationBarHeight: navigationBarHeight
-                        ))]
+                        selectionSheetDetents(
+                            fitted: .height(TerminalSelectionSheetLayout.sheetHeight(
+                                contentHeight: contentHeight,
+                                navigationBarHeight: navigationBarHeight,
+                                headerHeight: headerHeight
+                            )),
+                            gridPresentation: gridPresentation
+                        )
                     )
-                    .presentationContentInteraction(.scrolls)
-                    .presentationDragIndicator(.hidden)
+                    // A sheet that can be pulled taller grows before its grid scrolls.
+                    .presentationContentInteraction(gridPresentation == .fitted ? .scrolls : .automatic)
+                    .presentationDragIndicator(gridPresentation == .fitted ? .hidden : .visible)
                     .remuxSheetPresentationBackground()
-                    .ghosttyTerminalChromePresentation(
-                        presentation.terminalTheme.terminalChromeColorScheme,
-                        chromeStyle: presentation.terminalTheme.terminalChromeStyle
-                    )
+                    .ghosttyTerminalChromePresentation(presentation.terminalTheme.terminalChromeColorScheme)
             }
+            .ghosttyCloseConfirmationDialog(selectionSheet == nil ? askedCloseQuestion : nil)
             .sheet(isPresented: $isShortcutsSettingsPresented) {
-                ShortcutsSettingsSheet(
-                    store: shortcutStore,
-                    theme: presentation.terminalTheme
-                )
+                ShortcutsSettingsSheet(store: shortcutStore)
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
                     .remuxSheetPresentationBackground()
-                    .ghosttyTerminalChromePresentation(
-                        presentation.terminalTheme.terminalChromeColorScheme,
-                        chromeStyle: presentation.terminalTheme.terminalChromeStyle
-                    )
+                    .ghosttyTerminalChromePresentation(presentation.terminalTheme.terminalChromeColorScheme)
             }
             .sheet(item: $shortcutEditorRequest) { request in
-                ShortcutEditorSheet(
-                    request: request,
-                    theme: presentation.terminalTheme
-                ) { shortcut, favorite in
+                ShortcutEditorSheet(request: request) { shortcut, favorite in
                     shortcutStore.update {
                         $0.upsertShortcut(shortcut)
                         if favorite {
@@ -573,23 +679,22 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
                 .remuxSheetPresentationBackground()
-                .ghosttyTerminalChromePresentation(
-                    presentation.terminalTheme.terminalChromeColorScheme,
-                    chromeStyle: presentation.terminalTheme.terminalChromeStyle
-                )
+                .ghosttyTerminalChromePresentation(presentation.terminalTheme.terminalChromeColorScheme)
             }
             .sheet(item: $attachmentPreviewRequest) { request in
                 GhosttyAttachmentPreviewSheet(
                     attachments: composerAttachmentsBinding,
-                    initiallySelectedAttachmentID: request.attachmentID
+                    initiallySelectedAttachmentID: request.attachmentID,
+                    onRemove: removePendingAttachment
                 )
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
                 .remuxSheetPresentationBackground()
-                .ghosttyTerminalChromePresentation(
-                    presentation.terminalTheme.terminalChromeColorScheme,
-                    chromeStyle: presentation.terminalTheme.terminalChromeStyle
-                )
+                .ghosttyTerminalChromePresentation(presentation.terminalTheme.terminalChromeColorScheme)
+            }
+            .fullScreenCover(isPresented: $isAttachmentCameraPresented) {
+                GhosttyAttachmentCameraPicker(onFinish: handleAttachmentCameraCapture)
+                    .ignoresSafeArea()
             }
             .photosPicker(
                 isPresented: $isAttachmentPhotosPickerPresented,
@@ -608,6 +713,11 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 guard projection.shouldDismissPaneSheet else { return }
                 dismissSelectionSheet()
             }
+            .onChange(of: screenProjection.viewport.popup?.id) { _, popupID in
+                // The Tabs and Panes sheets act on the tab a popup holds.
+                guard popupID != nil, selectionSheet != nil else { return }
+                dismissSelectionSheet()
+            }
             .onChange(of: attachmentPhotoSelections) { _, items in
                 guard !items.isEmpty else { return }
                 attachmentPhotoSelections = []
@@ -623,11 +733,6 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
             .onChange(of: interactionProjection.selectedActiveLeafID) { _, activeLeafID in
                 handleActiveLeafChange(activeLeafID)
             }
-            .onChange(of: model.externalNavigationRevision) { _, _ in
-                guard isSelected else { return }
-                selectionSheetBinding.wrappedValue = nil
-                isShortcutPalettePresented = false
-            }
             .onReceive(composerUpdates) { _ in
                 composerRevision &+= 1
 #if DEBUG
@@ -638,15 +743,36 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 handleTerminalCoverInputAvailabilityChange(isInputAvailable)
             }
             .onChange(of: inputCoordinator.keyboardMode) { _, mode in
-                // Sizes reported while the software keyboard is up are
-                // transient; flag them so reconnects carry the settled
-                // viewport (the mode flips before the layout changes,
-                // so the hint always precedes the affected report).
-                model.setViewportStabilityHint(stable: mode == .hidden)
                 if mode == .hidden, terminalCoverPhase.isRestoringKeyboard {
                     cancelTerminalCoverKeyboardRestoration(reason: "keyboardHidden")
                 }
             }
+            .onChange(of: keyboardHolder) { _, holder in
+                guard holder != .none else { return }
+                // Taking the keyboard ends any scroll still in motion, as a touch ends a fling: a fling left going
+                // would carry the pane on under the keyboard, undo its return to the live rows, and lower the
+                // keyboard again with its steps back.
+                stopScrollingShownSurfaces()
+                // The terminal's keyboard is for typing, which returns the pane to its live rows anyway: go there as
+                // it opens or the composer hands it over, so the line being typed on comes up above it. The
+                // composer's keyboard leaves the pane as it is.
+                if holder == .terminal { model.returnFocusedPaneToLiveRows() }
+            }
+            .onChange(of: model.paneFindPresentation == nil) { _, ended in
+                if ended, isFindPresented { closeFind() }
+            }
+            .onChange(of: isSelected) { _, selected in
+                if !selected, isFindPresented { closeFind() }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background, isFindPresented { closeFind() }
+            }
+            .onChange(of: model.externalNavigationRevision) { _, _ in
+                dismissSelectionSheet()
+                isShortcutPalettePresented = false
+                if isFindPresented { closeFind() }
+            }
+            .onDisappear { if isFindPresented { closeFind() } }
             .onChange(of: model.commandFailureEvent) { _, event in
                 handleCommandFailureEvent(event)
             }
@@ -665,8 +791,6 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
             }
 #endif
         }
-        .preferredColorScheme(presentation.terminalTheme.terminalChromeColorScheme)
-        .environment(\.ghosttyTerminalChromeStyle, presentation.terminalTheme.terminalChromeStyle)
         .onAppear {
             GhosttyRuntimeTrace.flowEvent(
                 sessionOpenFlowID,
@@ -688,7 +812,6 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
 
     private var shouldHandleTerminalKeyboardNotification: Bool {
         isSelected
-            && selectionSheet == nil
             && !isShortcutsSettingsPresented
             && shortcutEditorRequest == nil
             && attachmentPreviewRequest == nil
@@ -696,10 +819,20 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
 
     private var isAttachmentInputOwnerPresented: Bool {
         GhosttyAttachmentInputOwnerProjection(
+            isCameraPresented: isAttachmentCameraPresented,
             isPhotosPickerPresented: isAttachmentPhotosPickerPresented,
             isFileImporterPresented: isAttachmentFileImporterPresented,
             isPreviewPresented: attachmentPreviewRequest != nil
         ).isTransientInputOwnerPresented
+    }
+
+    /// Something presented over the terminal: the app's sheets and previews, or this screen's own Tabs and
+    /// Panes sheet. Under any of them the terminal gives up the keyboard, and it gets it back when the last
+    /// one goes (`terminalCoverPhase`). UIKit only hides the keyboard of a responder under a sheet, and
+    /// anything in the sheet that reloads input views, as a menu's list does, would bring it back over the
+    /// sheet; with a menu open there, UIKit's keyboard and the sheet's layout then never settle.
+    private var isTerminalInputCovered: Bool {
+        isTerminalCovered || selectionSheet != nil
     }
 
     private var isTransientInputOwnerPresented: Bool {
@@ -707,6 +840,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
             || isShortcutsSettingsPresented
             || shortcutEditorRequest != nil
             || terminalCoverPhase.ownsTerminalInput
+            || isFindPresented || isReadingAfterFind
     }
 
     private var selectionSheetBinding: Binding<GhosttySurfaceSelectionSheet?> {
@@ -721,9 +855,12 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         if isSelected {
             GhosttyComposeBar(
                 composer: composer,
-                isTerminalInputAvailable: isTerminalInputAvailable,
-                wantsKeyboardFocus: inputCoordinator.keyboardMode == .system
-                    && inputCoordinator.keyboardOwner == .composer,
+                canSubmit: isTerminalInputAvailable,
+                wantsKeyboardFocus: GhosttyComposerResponderFocusPolicy(
+                    keyboardMode: inputCoordinator.keyboardMode,
+                    keyboardOwner: inputCoordinator.keyboardOwner,
+                    isTransientInputOwnerPresented: isTransientInputOwnerPresented
+                ).wantsFirstResponder,
                 isSoftwareKeyboardVisible: inputCoordinator.keyboardMode == .system
                     && inputCoordinator.keyboardOwner == .composer
                     && softwareKeyboardOverlapHeight > 0,
@@ -735,6 +872,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 onKeyboardResponderAttached: handleComposerKeyboardResponderAttached,
                 onDismissKeyboard: dismissComposerKeyboard,
                 onClose: closeComposer,
+                onTakePhoto: attachmentCameraAction,
                 onChoosePhotos: openAttachmentPhotosPicker,
                 onChooseFiles: openAttachmentFilePicker,
                 onOpenAttachment: showPendingAttachmentPreview,
@@ -750,7 +888,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
     }
 
     private var isTerminalInputAvailable: Bool {
-        model.terminalInteractionProjection.isInputAvailable
+        model.terminalInteractionProjection.isInputAvailable && !isFindPresented && !isReadingAfterFind
     }
 
     private var isTerminalViewportFrozen: Bool {
@@ -789,6 +927,16 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         _ surfaceID: UUID,
         shouldShowKeyboard: Bool
     ) {
+        if isFindPresented {
+            if surfaceID != findSurfaceID { closeFind(); _ = model.focusPane(surfaceID) }
+            else { findWantsKeyboard = false }
+            return
+        }
+        if isReadingAfterFind { _ = model.focusPane(surfaceID); return }
+        if surfaceID == model.terminalScreenPresentationProjection.viewport.popup?.id {
+            handlePopupTap()
+            return
+        }
         GhosttyRuntimeTrace.flowBegin(
             "terminal.input",
             event: "ui.tap.surface",
@@ -806,10 +954,8 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
             return
         }
         let isInputAvailable = isTerminalInputAvailable
-        let requestsKeyboard = shouldShowKeyboard && model.tapKeyboardBehavior(forSurfaceID: surfaceID)
-            .showsKeyboard(defaultValue: presentation.showKeyboardOnTerminalTap)
         if !isActiveComposerPresented {
-            if requestsKeyboard {
+            if shouldShowKeyboard {
                 showSystemKeyboard()
             } else {
                 refocusSystemKeyboardIfActive()
@@ -820,9 +966,15 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
             event: "ui.tap.surface.end",
             fields: [
                 "activated": "\(isInputAvailable)",
-                "keyboard_requested": "\(requestsKeyboard)",
+                "keyboard_requested": "\(shouldShowKeyboard)",
             ]
         )
+    }
+
+    /// A tap on the popup brings up the keyboard, as a tap on a pane does; the popup takes the input.
+    private func handlePopupTap() {
+        guard !isActiveComposerPresented else { return }
+        showSystemKeyboard()
     }
 
     private func handleWindowSwipe(_ direction: GhosttyRuntimeSelectionDirection) {
@@ -850,6 +1002,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
     }
 
     private func toggleKeyboardChrome() {
+        if isReadingAfterFind { isReadingAfterFind = false; model.resumeFindInput() }
         let isInputAvailable = isTerminalInputAvailable
         GhosttyRuntimeTrace.flowBegin(
             "terminal.input",
@@ -887,7 +1040,8 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
     }
 
     private func openComposer() {
-        guard !composer.isSubmitting else { return }
+        guard !isFindPresented, !composer.isSubmitting else { return }
+        if isReadingAfterFind { isReadingAfterFind = false; model.resumeFindInput() }
         withAnimation(GhosttyKeyboardChromeAnimation.composerTransition) {
             composer.open()
         }
@@ -952,10 +1106,35 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         showComposerKeyboard()
     }
 
+    /// The input the system keyboard is up for, none while it is down.
+    private var keyboardHolder: GhosttyKeyboardOwner {
+        inputCoordinator.keyboardMode == .system ? inputCoordinator.keyboardOwner : .none
+    }
+
+    private func stopScrollingShownSurfaces() {
+        let viewport = model.terminalScreenPresentationProjection.viewport
+        for id in viewport.panes.map(\.id) + [viewport.popup?.id].compactMap({ $0 }) {
+            model.terminalManagedSurfaceLookup.managedSurface(for: id)?.stopScrolling()
+        }
+    }
+
     private func dismissComposerKeyboard() {
-        guard isActiveComposerPresented,
-              inputCoordinator.keyboardMode == .system,
-              inputCoordinator.keyboardOwner == .composer else { return }
+        guard isActiveComposerPresented, inputCoordinator.keyboardOwner == .composer else { return }
+        dismissSystemKeyboard()
+    }
+
+    /// Scrolling back is reading, so the software keyboard steps aside, as it does in other iOS apps: into a pane's
+    /// history, or through a program's own scrolling, as an agent's transcript, a pager or an editor scrolls on the
+    /// alternate screen. With a hardware keyboard connected the input stays: what shows of the system keyboard then is
+    /// at most its shortcut bar, and lowering it would stop the hardware keyboard's typing reaching the terminal.
+    private func handleScrollBack() {
+        guard inputCoordinator.isSoftwareKeyboardVisible, GCKeyboard.coalesced == nil else { return }
+        dismissSystemKeyboard()
+    }
+
+    /// Lowers the system keyboard for whichever input holds it, as its own key would.
+    private func dismissSystemKeyboard() {
+        guard inputCoordinator.keyboardMode == .system else { return }
 
         let projection = GhosttyKeyboardToggleProjection(
             keyboardMode: inputCoordinator.keyboardMode,
@@ -1001,6 +1180,9 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
     }
 
     private func handleScenePhaseChange(_ phase: ScenePhase) {
+        if phase == .background {
+            keyboardResponderHandoff.resolveTerminalComposition(for: .cancel)
+        }
         if terminalCoverPhase.isRestoringKeyboard {
             guard phase == .active else { return }
             resumeTerminalCoverKeyboardRestorationIfPossible()
@@ -1014,7 +1196,19 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         )
 
         guard projection.shouldRefocusSystemKeyboard else { return }
+        bringTerminalKeyboardBackIfActive()
+    }
+
+    /// Asks for the terminal's keyboard again where it may have gone away under the focused terminal, as after an
+    /// unexpected hide or a return to the app. Focus alone doesn't show it then, so while the terminal holds the
+    /// keyboard and keeps its focus, including through a pane that is still getting ready, the keyboard is presented
+    /// again too.
+    private func bringTerminalKeyboardBackIfActive() {
         refocusSystemKeyboardIfActive()
+        guard inputCoordinator.keyboardMode == .system, inputCoordinator.keyboardOwner == .terminal,
+              TerminalReadinessProjector.isKeyboardFocusAvailable(model.terminalScreenPresentationProjection.readiness)
+        else { return }
+        keyboardResponderHandoff.presentTerminalKeyboardAgain()
     }
 
     private func updateTerminalCoverPresentation(
@@ -1064,7 +1258,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
     @discardableResult
     private func finishTerminalCoverRestorationIfSettled(liveSize: CGSize) -> Bool {
         guard terminalCoverPhase.isRestoringKeyboard,
-              !isTerminalCovered,
+              !isTerminalInputCovered,
               scenePhase == .active,
               isSelected,
               isTerminalInputAvailable,
@@ -1087,14 +1281,14 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
 
     private func resumeTerminalCoverKeyboardRestorationIfPossible() {
         guard terminalCoverPhase.isRestoringKeyboard,
-              !isTerminalCovered,
+              !isTerminalInputCovered,
               scenePhase == .active,
               isSelected,
               isTerminalInputAvailable else {
             return
         }
 
-        refocusSystemKeyboardIfActive()
+        bringTerminalKeyboardBackIfActive()
     }
 
     private func handleTerminalCoverSelectionChange(_ selected: Bool) {
@@ -1234,7 +1428,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        isShortcutPalettePresented = false
+                        withAnimation(.easeOut(duration: 0.18)) { isShortcutPalettePresented = false }
                     }
 
                 ShortcutPalette(
@@ -1264,7 +1458,9 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 .padding(.horizontal, 18)
                 .padding(.bottom, 8)
             }
-            .transition(.opacity)
+            // Grows out of the bottom leading corner, where the first key sits, as an iOS menu grows out of the
+            // button touched.
+            .transition(.scale(scale: 0.6, anchor: .bottomLeading).combined(with: .opacity))
         }
     }
 
@@ -1300,6 +1496,32 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         composer.retryAttachment(attachmentID)
     }
 
+    private var attachmentCameraAction: (() -> Void)? {
+        guard GhosttyAttachmentCameraPicker.isCameraAvailable else { return nil }
+        return openAttachmentCamera
+    }
+
+    private func openAttachmentCamera() {
+        Task { @MainActor in
+            // Asked here so a refusal gets an explanation; the camera would otherwise open on a black screen.
+            guard await AVCaptureDevice.requestAccess(for: .video) else {
+                presentAttachmentNotice("Camera access is off. Turn it on in Settings.")
+                return
+            }
+            isAttachmentCameraPresented = true
+        }
+    }
+
+    private func handleAttachmentCameraCapture(_ image: UIImage?) {
+        isAttachmentCameraPresented = false
+        guard let image else { return }
+
+        withAnimation(.easeOut(duration: 0.16)) {
+            composer.addCapturedPhoto(image, preparing: attachmentTransferServiceFactory())
+            attachmentNotice = nil
+        }
+    }
+
     private func openAttachmentPhotosPicker() {
         isAttachmentPhotosPickerPresented = true
     }
@@ -1315,7 +1537,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         }
 
         withAnimation(.easeOut(duration: 0.16)) {
-            guard composer.addPhotoSelections(items) else {
+            guard composer.addPhotoSelections(items, preparing: attachmentTransferServiceFactory()) else {
                 presentAttachmentNotice("Couldn’t add the photos.")
                 return
             }
@@ -1333,7 +1555,10 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
 
             Task {
                 do {
-                    let didAdd = try await composer.addSecurityScopedFiles(urls)
+                    let didAdd = try await composer.addSecurityScopedFiles(
+                        urls,
+                        preparing: attachmentTransferServiceFactory()
+                    )
                     await MainActor.run {
                         guard didAdd else {
                             presentAttachmentNotice("Couldn’t add the file.")
@@ -1363,13 +1588,12 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         let pasteboard = UIPasteboard.general
 
         if pasteboard.hasImages {
-            guard let request = GhosttyAttachmentPasteboardSnapshot.currentImageProviderRequest()
-            else {
+            guard let image = GhosttyAttachmentPasteboardSnapshot.currentImage(pasteboard) else {
                 presentAttachmentNotice("Couldn’t paste the image.")
                 return false
             }
             withAnimation(.easeOut(duration: 0.16)) {
-                composer.addPastedImage(request)
+                composer.addPastedImage(image, preparing: attachmentTransferServiceFactory())
                 attachmentNotice = nil
             }
             return true
@@ -1385,7 +1609,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
 
     private func stagePastedFile(_ url: URL) {
         withAnimation(.easeOut(duration: 0.16)) {
-            composer.addPastedFile(url)
+            composer.addPastedFile(url, preparing: attachmentTransferServiceFactory())
             attachmentNotice = nil
         }
     }
@@ -1411,15 +1635,19 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
     }
 
     private func showShortcutPalette() {
-        terminalInputController.clearControl()
-        isShortcutPalettePresented = true
+        terminalInputController.clearModifiers()
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) { isShortcutPalettePresented = true }
     }
 
     private func executeShortcut(_ shortcut: Shortcut) {
+        // A shortcut's sequence follows what was typed, so a draft is finished once before it.
+        guard keyboardResponderHandoff.resolveTerminalComposition(
+            for: .finish(preservingModifiers: true)
+        ) != .refused else { return }
         Task { @MainActor in
             let executor = ShortcutExecutor(
-                sendText: sendTerminalText,
-                sendKey: sendTerminalKeyEvent
+                sendText: { sendTerminalText($0) },
+                sendKey: { sendTerminalKeyEvent($0) }
             )
             if await executor.execute(shortcut) {
                 isShortcutPalettePresented = false
@@ -1427,38 +1655,70 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         }
     }
 
-    private func toggleControlModifier() {
-        terminalInputController.toggleControl()
-        if terminalInputController.isControlArmed, inputCoordinator.keyboardMode == .hidden {
+    private func toggleModifier(_ modifier: ShortcutModifiers) {
+        // A modifier arms for what comes next, so a draft typed before it is finished first.
+        let arms = !terminalInputController.armedModifiers.contains(modifier)
+        if arms,
+           keyboardResponderHandoff.resolveTerminalComposition(
+               for: .finish(preservingModifiers: true)
+           ) == .refused {
+            return
+        }
+        terminalInputController.toggleModifier(modifier)
+        // Control and Alt usually go with a letter, so they bring up the keyboard. Shift doesn't: the
+        // keyboard has its own Shift for letters, so a toolbar Shift is for a toolbar key or Return.
+        if arms, modifier != .shift, inputCoordinator.keyboardMode == .hidden {
             showSystemKeyboard()
         }
     }
 
-    private func showWindows(availableSize: CGSize) {
-        guard !composer.isSubmitting else { return }
+    /// A toolbar key settles the keyboard's draft first: Return confirms it and Escape cancels it,
+    /// either without reaching the terminal; Backspace and Delete do nothing while it is open; any
+    /// other key finishes it, keeping the armed modifiers for the key itself. Without a draft the key goes
+    /// to the terminal.
+    private func performToolbarKey(_ event: GhosttySurfaceKeyEvent) -> Bool {
+        let (action, consumesDraft): (GhosttyTerminalCompositionAction, Bool) = switch event.keyCode {
+        case .enter: (.finish(preservingModifiers: false), true)
+        case .escape: (.cancel, true)
+        case .backspace, .delete: (.delete, true)
+        default: (.finish(preservingModifiers: true), false)
+        }
+        switch keyboardResponderHandoff.resolveTerminalComposition(for: action) {
+        case .refused:
+            return false
+        case .noDraft:
+            return sendTerminalKeyEvent(event)
+        case .canceled:
+            // The modifiers were armed for the draft that is gone, not for whatever comes next.
+            terminalInputController.clearModifiers()
+        case .finished, .kept:
+            break
+        }
+        return consumesDraft || sendTerminalKeyEvent(event)
+    }
+
+    /// A toolbar key that types: a draft being composed is finished first, keeping armed modifiers for the key, which
+    /// then goes as typed text with its own modifiers.
+    private func performToolbarText(_ text: String, holding modifiers: ShortcutModifiers) -> Bool {
+        switch keyboardResponderHandoff.resolveTerminalComposition(for: .finish(preservingModifiers: true)) {
+        case .refused:
+            return false
+        case .canceled:
+            terminalInputController.clearModifiers()
+        case .noDraft, .finished, .kept:
+            break
+        }
+        return sendTerminalText(text, holding: modifiers)
+    }
+
+    private func showWindows() {
+        guard !composer.isSubmitting, model.terminalScreenPresentationProjection.viewport.popup == nil else { return }
         model.claimActiveTmuxViewportIfNeeded()
         guard let projection = model.windowSheetPresentationProjection() else { return }
         GhosttyRuntimeTrace.flowEventIfActive("tmux.newWindow", event: "ui.showWindows")
-        let layout = PanePreviewLayout.windowMetrics(availableSize: availableSize)
-        let session = makeWindowPreviewSession(
-            leafIDs: projection.previewLeafIDs,
-            layout: layout
-        )
-        applySelectionSheetPresentation(.windows(session))
-        session.startRefreshing()
-    }
-
-    private func makeWindowPreviewSession(
-        leafIDs: [UUID],
-        layout: PanePreviewLayout.Metrics
-    ) -> GhosttyPanePreviewSession {
-        let dimensions = PanePreviewLayout.windowPhysicalPixelBudget(
-            metrics: layout,
-            scale: displayScale
-        )
-        return model.makePanePreviewSession(
-            leafIDs: leafIDs,
-            pixelBudget: .init(width: dimensions.width, height: dimensions.height)
+        shownWindowGroupID = nil
+        applySelectionSheetPresentation(
+            .windows(model.makePanePreviewSession(leafIDs: projection.previewLeafIDs))
         )
     }
 
@@ -1477,14 +1737,14 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
     private func cancelSelectionSheetPreviewSession(_ sheet: GhosttySurfaceSelectionSheet?) {
         switch sheet {
         case .windows(let session):
-            session.cancelAll()
+            session?.cancelAll()
         case .panes, .none:
             break
         }
     }
 
     private func showPanes() {
-        guard !composer.isSubmitting else { return }
+        guard !composer.isSubmitting, model.terminalScreenPresentationProjection.viewport.popup == nil else { return }
         model.claimActiveTmuxViewportIfNeeded()
         guard let projection = model.selectedPaneSheetPresentationProjection() else { return }
         GhosttyRuntimeTrace.flowEventIfActive("tmux.splitPane", event: "ui.showPanes")
@@ -1513,26 +1773,22 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         }
     }
 
-    private func sendTerminalText(_ text: String) -> Bool {
-        terminalInputController.performTextInput(
-            text,
-            submit: submitTerminalText(_:),
-            schedulePrefixFlush: scheduleTmuxPrefixInputFlush(token:),
-            enterCopyMode: {
-                let outcome = model.enterFocusedTmuxCopyMode()
-                if outcome.isQueued {
-                    GhosttyRuntimeTrace.flowEventIfActive(
-                        "terminal.input",
-                        event: "ui.tmuxPrefix.copyMode.queued"
-                    )
-                    return true
-                }
-                return false
-            }
+    private func sendTerminalText(
+        _ text: String,
+        holding: ShortcutModifiers = [],
+        appliesModifiers: Bool = true
+    ) -> Bool {
+        guard !isFindPresented, !isReadingAfterFind else { return false }
+        if appliesModifiers, let returnKey = terminalInputController.armedReturnKeyEvent(for: text) {
+            return sendTerminalKeyEvent(returnKey)
+        }
+        return submitTerminalText(
+            terminalInputController.receiveText(text, holding: holding, appliesModifiers: appliesModifiers)
         )
     }
 
     private func submitTerminalText(_ outbound: String) -> Bool {
+        guard !isFindPresented, !isReadingAfterFind else { return false }
         let start = GhosttyRuntimeTrace.nowNanos()
         let submittedAt = GhosttyRuntimeTrace.latencyEnabled ? start : nil
         if let submittedAt {
@@ -1550,6 +1806,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
             ),
             at: submittedAt
         )
+        stopScrolling(surfaceID: model.focusedInputSurfaceID)
         let result = model.sendInputToFocusedSurface(outbound)
         GhosttyRuntimeTrace.perf(
             "input.sendText bytes=\(outbound.lengthOfBytes(using: .utf8)) result=\(result) accepted=\(result.isAccepted) elapsed_ms=\(GhosttyRuntimeTrace.elapsedMilliseconds(from: start))"
@@ -1572,47 +1829,26 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         return result.isAccepted
     }
 
-    private func scheduleTmuxPrefixInputFlush(token: UInt64) {
-        Task { @MainActor in
-            do {
-                try await Task.sleep(for: Self.tmuxPrefixFlushDelay)
-            } catch {
-                return
-            }
-
-            flushPendingTmuxPrefixInputIfNeeded(matching: token)
-        }
-    }
-
-    private func flushPendingTmuxPrefixInputIfNeeded() {
-        guard let input = terminalInputController.flushPendingTmuxPrefixInput() else { return }
-        _ = submitTerminalText(input)
-    }
-
-    private func flushPendingTmuxPrefixInputIfNeeded(matching token: UInt64) {
-        guard let input = terminalInputController.flushPendingTmuxPrefixInput(matching: token) else { return }
-        _ = submitTerminalText(input)
-    }
-
     private func sendTerminalPaste(_ text: String) -> Bool {
-        terminalInputController.performPaste(
-            text,
-            submitPendingPrefix: submitTerminalText(_:),
-            sendPaste: { model.sendPasteToFocusedSurface($0).isAccepted }
-        )
+        guard !isFindPresented, !isReadingAfterFind else { return false }
+        terminalInputController.receivePaste()
+        stopScrolling(surfaceID: model.focusedInputSurfaceID)
+        return model.sendPasteToFocusedSurface(text).isAccepted
     }
 
+    /// The message goes where it was written, captured now: the popup over the tab when one is shown, which
+    /// takes the tab's input, else the selected pane.
     private func submitComposer() {
         let interaction = model.terminalInteractionProjection
-        guard interaction.isInputAvailable,
-              let surfaceID = interaction.selectedActiveLeafID else {
+        guard isTerminalInputAvailable,
+              let surfaceID = model.terminalScreenPresentationProjection.viewport.popup?.id ?? interaction.selectedActiveLeafID else {
             composer.statusMessage = "Couldn’t send. Message kept."
             return
         }
 
         attachmentPreviewRequest = nil
         attachmentNotice = nil
-        let selectedWindowName = model.windowSelectionSheetRenderProjection()
+        let selectedWindowName = model.windowSelectionSheetRenderProjection(group: nil)
             .windows.first(where: \.isSelected)?.displayName
         composer.submit(
             to: GhosttyComposerSubmissionDestination(
@@ -1624,7 +1860,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 ),
                 makeAttachmentTransferService: attachmentTransferServiceFactory,
                 prepareTerminalInput: {
-                    terminalInputController.clearControl()
+                    terminalInputController.clearModifiers()
                     scrollComposerDestinationToBottom(surfaceID)
                 },
                 sendPaste: { text in
@@ -1632,26 +1868,14 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 },
                 sendEnter: {
                     await sendComposerEnter(to: surfaceID)
-                },
-                onSubmitted: {
-                    dismissComposerKeyboard()
-                    withAnimation(GhosttyKeyboardChromeAnimation.composerTransition) {
-                        composer.close()
-                    }
                 }
             )
         )
     }
 
     private func sendTerminalPaste(_ text: String, to surfaceID: UUID) async -> Bool {
-        let action = terminalInputController.receivePaste(text)
-        if let pendingPrefixInput = action.pendingPrefixInput {
-            _ = submitTerminalText(pendingPrefixInput)
-        }
-        return await model.sendPasteAwaitingCommandCompletion(
-            action.text,
-            to: surfaceID
-        )
+        terminalInputController.receivePaste()
+        return await model.sendPasteAwaitingCommandCompletion(text, to: surfaceID)
     }
 
     private func sendComposerEnter(to surfaceID: UUID) async -> Bool {
@@ -1679,30 +1903,26 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
     }
 
     private func scrollComposerDestinationToBottom(_ surfaceID: UUID) {
-        guard let surface = model.terminalManagedSurfaceLookup.managedSurface(for: surfaceID) else {
-            return
-        }
-        surface.refreshInteractionState()
-        guard surface.scrollRoute == .viewport else { return }
-        _ = surface.scrollToPosition(
-            row: surface.scrollState.maxRow,
-            cellOffset: 0
-        )
+        stopScrolling(surfaceID: surfaceID)
+        model.terminalManagedSurfaceLookup.managedSurface(for: surfaceID)?.scrollViewportToBottom()
     }
 
-    private func sendTerminalKeyEvent(_ event: GhosttySurfaceKeyEvent) -> Bool {
-        terminalInputController.performKeyEvent(
-            event,
-            submitPendingPrefix: submitTerminalText(_:),
-            sendKey: { event in
-                let start = GhosttyRuntimeTrace.nowNanos()
-                let result = model.sendKeyEventToFocusedSurface(event)
-                GhosttyRuntimeTrace.perf(
-                    "input.sendKey result=\(result) accepted=\(result.isAccepted) elapsed_ms=\(GhosttyRuntimeTrace.elapsedMilliseconds(from: start))"
-                )
-                return result.isAccepted
-            }
+    /// Input to the terminal is a new intent, as a touch is: it ends a scroll of its pane still in motion, which
+    /// would otherwise carry the pane back into history after the input returned it to its live rows.
+    private func stopScrolling(surfaceID: UUID?) {
+        surfaceID.flatMap { model.terminalManagedSurfaceLookup.managedSurface(for: $0) }?.stopScrolling()
+    }
+
+    private func sendTerminalKeyEvent(_ event: GhosttySurfaceKeyEvent, appliesModifiers: Bool = true) -> Bool {
+        guard !isFindPresented, !isReadingAfterFind else { return false }
+        let outbound = terminalInputController.receiveKeyEvent(event, appliesModifiers: appliesModifiers)
+        let start = GhosttyRuntimeTrace.nowNanos()
+        stopScrolling(surfaceID: model.focusedInputSurfaceID)
+        let result = model.sendKeyEventToFocusedSurface(outbound)
+        GhosttyRuntimeTrace.perf(
+            "input.sendKey result=\(result) accepted=\(result.isAccepted) elapsed_ms=\(GhosttyRuntimeTrace.elapsedMilliseconds(from: start))"
         )
+        return result.isAccepted
     }
 
     private func updateKeyboardVisibility(with notification: Notification) {
@@ -1733,6 +1953,23 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 "beginTransition": "\(projection.shouldBeginViewportTransition)",
             ]
         )
+        // UIKit also posts these with the keyboard where it already rests, for one many times a second while a menu
+        // is open. Such a notification changes nothing; acting on it would redraw the screen, and with a menu open
+        // the redraw makes UIKit post again.
+        if projection.isVisible,
+           projection.overlapHeight == softwareKeyboardOverlapHeight,
+           !terminalViewportCoordinator.isKeyboardTransitionActive,
+           !isAwaitingSystemKeyboardPresentation {
+            var updatedCoordinator = inputCoordinator
+            updatedCoordinator.updateSoftwareKeyboardVisibility(
+                true,
+                isInputCovered: isTerminalInputCovered || isFindPresented || isReadingAfterFind
+            )
+            if updatedCoordinator == inputCoordinator {
+                GhosttyRuntimeTrace.perf("kbd.visibility unchanged overlap=\(projection.overlapHeight)")
+                return
+            }
+        }
         GhosttyRuntimeTrace.perf(
             "kbd.visibility visible=\(projection.isVisible) overlap=\(projection.overlapHeight) duration_ms=\(String(format: "%.3f", projection.animationDuration * 1000)) fallback_ms=\(String(format: "%.3f", projection.fallbackDelay * 1000)) beginTransition=\(projection.shouldBeginViewportTransition) awaitingSystem=\(isAwaitingSystemKeyboardPresentation) frame=\(Int(frameEnd.origin.x)),\(Int(frameEnd.origin.y)),\(Int(frameEnd.width)),\(Int(frameEnd.height))"
         )
@@ -1755,7 +1992,10 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
             keyboardViewportTransitionCoordinator.observeKeyboardVisibility(isVisible: projection.isVisible)
 
             var updatedCoordinator = inputCoordinator
-            updatedCoordinator.updateSoftwareKeyboardVisibility(projection.isVisible)
+            updatedCoordinator.updateSoftwareKeyboardVisibility(
+                projection.isVisible,
+                isInputCovered: isTerminalInputCovered || isFindPresented || isReadingAfterFind
+            )
             if updatedCoordinator != inputCoordinator {
                 inputCoordinator = updatedCoordinator
             }
@@ -1983,7 +2223,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
     private func recoverSystemKeyboardAfterUnexpectedHide() {
         let request = keyboardViewportTransitionCoordinator.prepareUnexpectedHideRecovery()
         beginKeyboardViewportTransition(request)
-        refocusSystemKeyboardIfActive()
+        bringTerminalKeyboardBackIfActive()
         GhosttyRuntimeTrace.perf(
             "kbd.transition recoverUnexpectedHide mode=\(inputCoordinator.keyboardMode.traceLabel) token=\(inputCoordinator.terminalActivationToken)"
         )
@@ -2057,7 +2297,14 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         )
         let effect = model.createTopLevelInteractionEffect()
         performTopologyActionInteraction(effect) {
-            model.createTopLevel()
+            model.createTopLevel(inGroup: shownWindowGroupID)
+        }
+    }
+
+    private func createTopLevelGroupFromSelectionSheet() {
+        let effect = model.createTopLevelInteractionEffect()
+        performTopologyActionInteraction(effect) {
+            model.createTopLevelGroup(from: shownWindowGroupID)
         }
     }
 
@@ -2091,6 +2338,32 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         performTopologyActionInteraction(effect) {
             model.splitFocusedPane(direction)
         }
+    }
+
+    private var findPaneAction: ((UUID) -> Void)? {
+        guard model.canFindInPane else { return nil }
+        return { id in beginFind(id) }
+    }
+
+    private func beginFind(_ surfaceID: UUID) {
+        guard !composer.isSubmitting, model.beginFind(in: surfaceID) else { return }
+        isReadingAfterFind = true
+        isFindPresented = true; findSurfaceID = surfaceID
+        findQuery = ""; findWantsKeyboard = false
+        terminalInputController.clearModifiers()
+        inputCoordinator.dismissKeyboard()
+        if let effect = topologyActionInputRefocusCoordinator.cancelForCommandFailure() {
+            _ = applyTopologyInputRefocusEffect(effect)
+        }
+        if terminalCoverPhase.ownsTerminalInput { terminalCoverPhase = .covered(restoreKeyboard: false) }
+        dismissSelectionSheet()
+    }
+
+    private func closeFind() {
+        findWantsKeyboard = false; isFindPresented = false; findSurfaceID = nil
+        isReadingAfterFind = true
+        inputCoordinator.dismissKeyboard()
+        model.endFind()
     }
 
     private func selectPaneFromSelectionSheet(_ id: UUID) {
@@ -2131,16 +2404,23 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         _ = model.setFocusedPaneZoomed(zoomed)
     }
 
+    /// A sheet listing one group's windows is as tall as the largest group needs, so it keeps its height
+    /// as the group changes.
     private func selectionSheetContentHeight(
         for sheet: GhosttySurfaceSelectionSheet,
+        windowProjection: GhosttyWindowSelectionSheetRenderProjection?,
         windowLayout: PanePreviewLayout.Metrics,
         paneTopologySize: CGSize,
         maximumContentHeight: CGFloat
     ) -> CGFloat {
         switch sheet {
-        case .windows:
+        case .windows(let session):
+            let count = windowProjection.map { $0.grouping?.largestWindowCount ?? $0.windows.count } ?? 0
+            guard session != nil else {
+                return GhosttyWindowRowList.idealHeight(rowCount: count, maximumContentHeight: maximumContentHeight)
+            }
             return PanePreviewLayout.gridIdealHeight(
-                itemCount: model.windowSelectionSheetRenderProjection().windows.count,
+                itemCount: count,
                 metrics: windowLayout,
                 maximumContentHeight: maximumContentHeight
             )
@@ -2149,40 +2429,70 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
         }
     }
 
+    /// How the sheet opens: only a grid of windows taller than its fitted height opens another way.
+    private func selectionSheetGridPresentation(
+        _ sheet: GhosttySurfaceSelectionSheet,
+        windowProjection: GhosttyWindowSelectionSheetRenderProjection?,
+        windowLayout: PanePreviewLayout.Metrics,
+        contentHeight: CGFloat
+    ) -> PanePreviewLayout.GridPresentation {
+        guard case .windows(let session) = sheet, session != nil, let windowProjection else { return .fitted }
+        return PanePreviewLayout.gridPresentation(
+            itemCount: windowProjection.windows.count,
+            currentIndex: windowProjection.windows.firstIndex(where: \.isSelected),
+            metrics: windowLayout,
+            fittedHeight: contentHeight
+        )
+    }
+
+    private func selectionSheetDetents(
+        fitted: PresentationDetent,
+        gridPresentation: PanePreviewLayout.GridPresentation
+    ) -> Set<PresentationDetent> {
+        switch gridPresentation {
+        case .fitted: [fitted]
+        case .fittedOrFull: [fitted, .large]
+        case .full: [.large]
+        }
+    }
+
     @ViewBuilder
     private func selectionSheetContent(
         _ sheet: GhosttySurfaceSelectionSheet,
+        windowProjection: GhosttyWindowSelectionSheetRenderProjection?,
         windowLayout: PanePreviewLayout.Metrics,
         paneTopologySize: CGSize,
         contentHeight: CGFloat
     ) -> some View {
         switch sheet {
         case .windows(let session):
-            GhosttyWindowSelectionSheet(
-                session: session,
-                projection: model.windowSelectionSheetRenderProjection(),
-                topLevelNoun: model.topLevelNoun,
-                sessionName: presentation.sessionName,
-                layout: windowLayout,
-                contentHeight: contentHeight,
-                commandFailureMessage: selectionSheetCommandFailureMessage,
-                tapKeyboardBehavior: model.tapKeyboardBehavior(inTopLevel:),
-                onSetTapKeyboardBehavior: model.setTapKeyboardBehavior(_:inTopLevel:),
-                onRefreshTapKeyboardSettings: model.refreshWindowTapKeyboardSettings,
-                onCreateWindow: createTopLevelFromSelectionSheet,
-                onSelect: selectTopLevelFromSelectionSheet,
-                onMoveWindow: { id, targetID in model.moveTopLevel(id, to: targetID) },
-                onRenameWindow: { id, name in model.renameTopLevel(id, to: name) },
-                onRemoveWindow: closeTopLevelFromSelectionSheet
-            )
+            if let windowProjection {
+                GhosttyWindowSelectionSheet(
+                    session: session,
+                    projection: windowProjection,
+                    topLevelNoun: model.topLevelNoun,
+                    sessionName: presentation.sessionName,
+                    terminalBackground: Color(uiColor: presentation.terminalTheme.terminalBackgroundUIColor),
+                    terminalSeparator: Color(uiColor: presentation.terminalTheme.terminalCompositeSeparatorUIColor),
+                    layout: windowLayout,
+                    contentHeight: contentHeight,
+                    commandFailureMessage: selectionSheetCommandFailureMessage,
+                    askedCloseQuestion: askedCloseQuestion,
+                    onCreateWindow: createTopLevelFromSelectionSheet,
+                    onSelect: selectTopLevelFromSelectionSheet,
+                    onRemoveWindow: closeTopLevelFromSelectionSheet,
+                    onRenameWindow: { id, name in model.renameTopLevel(id, to: name) },
+                    onShowGroup: { shownWindowGroupID = $0 },
+                    onCreateGroup: createTopLevelGroupFromSelectionSheet
+                )
+            }
 
         case .panes(let topLevelID):
             GhosttyPaneSelectionSheet(
                 projection: model.paneSelectionSheetRenderProjection(topLevelID: topLevelID),
-                topLevelNoun: model.topLevelNoun,
                 topologySize: paneTopologySize,
                 commandFailureMessage: selectionSheetCommandFailureMessage,
-                currentPaneLink: model.currentPaneDeepLink(serverID: presentation.serverID),
+                askedCloseQuestion: askedCloseQuestion,
                 onSplitPane: {
                     splitFocusedPaneFromSelectionSheet(
                         topLevelID: topLevelID,
@@ -2201,7 +2511,21 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                 onSelect: selectPaneFromSelectionSheet,
                 onRemovePane: { id in
                     closePaneFromSelectionSheet(id, topLevelID: topLevelID)
-                }
+                },
+                onRenamePane: { id, name in model.renamePane(id, to: name) },
+                onFindPane: findPaneAction,
+                deepLink: presentation.serverID.flatMap { model.currentPaneDeepLink(serverID: $0) }
+            )
+        }
+    }
+
+    /// The close the backend's server asked about: the open selection sheet asks it, else the screen.
+    private var askedCloseQuestion: GhosttyCloseQuestion? {
+        model.askedCloseConfirmation.map {
+            GhosttyCloseQuestion(
+                confirmation: $0,
+                confirmIdentifier: "terminal.close.asked.confirm",
+                answer: model.answerAskedCloseConfirmation(agreed:)
             )
         }
     }
@@ -2304,6 +2628,7 @@ private struct GhosttySurfaceScreenBodyEvalMarker: View {
 
 private struct GhosttyKeyboardContinuityAccessibilityMarker: View {
     let owner: GhosttyKeyboardOwner
+    let isTerminalFirstResponder: Bool
     let keyboardWillHideCount: Int
     let liveViewportSize: CGSize
     let effectiveViewportSize: CGSize
@@ -2325,7 +2650,7 @@ private struct GhosttyKeyboardContinuityAccessibilityMarker: View {
             .accessibilityElement()
             .accessibilityLabel("Keyboard continuity")
             .accessibilityValue(
-                "owner=\(ownerLabel);willHide=\(keyboardWillHideCount);"
+                "owner=\(ownerLabel);firstResponder=\(isTerminalFirstResponder);willHide=\(keyboardWillHideCount);"
                     + "liveViewport=\(liveViewportSize.traceLabel);"
                     + "effectiveViewport=\(effectiveViewportSize.traceLabel);"
                     + "bottomChrome=\(bottomChromeHeight.traceLabel);"
@@ -2466,8 +2791,24 @@ struct GhosttyPhoneChromeLayout: Equatable {
         isCompact ? 8 : 12
     }
 
+    static let topPadding: CGFloat = 4
+
     var bottomPadding: CGFloat {
         isCompact ? 2 : 4
+    }
+
+    /// The bottom chrome's height with only the toolbar (or the find bar, as tall) in it: the space the terminal
+    /// leaves for it. The composer and the keyboard cover more of the terminal instead.
+    var restingBottomChromeHeight: CGFloat {
+        GhosttyKeyboardChromeSizing.baselineHeight + Self.topPadding + bottomPadding
+    }
+}
+
+private enum GhosttyTerminalContainerSizePreferenceKey: PreferenceKey {
+    static let defaultValue = CGSize.zero
+
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        value = nextValue()
     }
 }
 
@@ -2500,12 +2841,7 @@ extension TerminalTheme {
     }
 
     var terminalChromeColorScheme: ColorScheme {
-        switch self {
-        case .remuxLight:
-            .light
-        case .ghosttyDefault, .remuxDark:
-            .dark
-        }
+        isLight ? .light : .dark
     }
 
     var terminalKeyboardAppearance: UIKeyboardAppearance {

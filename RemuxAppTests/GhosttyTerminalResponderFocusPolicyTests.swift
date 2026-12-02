@@ -2,9 +2,31 @@ import XCTest
 @testable import Remux
 
 final class GhosttyTerminalResponderFocusPolicyTests: XCTestCase {
+    func testUnavailablePanePausesInputWithoutSurrenderingRequestedKeyboard() {
+        let policy = GhosttyTerminalResponderFocusPolicy(
+            isSelected: true,
+            keyboardMode: .system,
+            keyboardOwner: .terminal,
+            isInputAvailable: false,
+            isKeyboardFocusAvailable: true,
+            isTransientInputOwnerPresented: false
+        )
+        XCTAssertFalse(policy.isResponderEnabled)
+        XCTAssertTrue(policy.wantsFirstResponder)
+    }
+
     func testAttachmentModalPresentationsBecomeTransientInputOwners() {
         XCTAssertTrue(
             GhosttyAttachmentInputOwnerProjection(
+                isCameraPresented: true,
+                isPhotosPickerPresented: false,
+                isFileImporterPresented: false,
+                isPreviewPresented: false
+            ).isTransientInputOwnerPresented
+        )
+        XCTAssertTrue(
+            GhosttyAttachmentInputOwnerProjection(
+                isCameraPresented: false,
                 isPhotosPickerPresented: true,
                 isFileImporterPresented: false,
                 isPreviewPresented: false
@@ -12,6 +34,7 @@ final class GhosttyTerminalResponderFocusPolicyTests: XCTestCase {
         )
         XCTAssertTrue(
             GhosttyAttachmentInputOwnerProjection(
+                isCameraPresented: false,
                 isPhotosPickerPresented: false,
                 isFileImporterPresented: true,
                 isPreviewPresented: false
@@ -19,6 +42,7 @@ final class GhosttyTerminalResponderFocusPolicyTests: XCTestCase {
         )
         XCTAssertTrue(
             GhosttyAttachmentInputOwnerProjection(
+                isCameraPresented: false,
                 isPhotosPickerPresented: false,
                 isFileImporterPresented: false,
                 isPreviewPresented: true
@@ -53,6 +77,7 @@ final class GhosttyTerminalResponderFocusPolicyTests: XCTestCase {
             keyboardMode: .system,
             keyboardOwner: .terminal,
             isInputAvailable: true,
+            isKeyboardFocusAvailable: true,
             isTransientInputOwnerPresented: false
         )
 
@@ -66,6 +91,7 @@ final class GhosttyTerminalResponderFocusPolicyTests: XCTestCase {
             keyboardMode: .system,
             keyboardOwner: .terminal,
             isInputAvailable: true,
+            isKeyboardFocusAvailable: true,
             isTransientInputOwnerPresented: true
         )
 
@@ -79,6 +105,7 @@ final class GhosttyTerminalResponderFocusPolicyTests: XCTestCase {
             keyboardMode: .hidden,
             keyboardOwner: .none,
             isInputAvailable: true,
+            isKeyboardFocusAvailable: true,
             isTransientInputOwnerPresented: false
         )
 
@@ -92,6 +119,7 @@ final class GhosttyTerminalResponderFocusPolicyTests: XCTestCase {
             keyboardMode: .system,
             keyboardOwner: .composer,
             isInputAvailable: true,
+            isKeyboardFocusAvailable: true,
             isTransientInputOwnerPresented: false
         )
 
@@ -114,5 +142,40 @@ final class GhosttyTerminalResponderFocusPolicyTests: XCTestCase {
         XCTAssertFalse(GhosttyTerminalCoverPhase.restoringKeyboard.ownsTerminalInput)
         XCTAssertTrue(GhosttyTerminalCoverPhase.restoringKeyboard.isRestoringKeyboard)
         XCTAssertFalse(GhosttyTerminalCoverPhase.visible.isRestoringKeyboard)
+    }
+
+    func testComposerHoldsKeyboardWhenItOwnsIt() {
+        XCTAssertTrue(
+            GhosttyComposerResponderFocusPolicy(
+                keyboardMode: .system,
+                keyboardOwner: .composer,
+                isTransientInputOwnerPresented: false
+            ).wantsFirstResponder
+        )
+        XCTAssertFalse(
+            GhosttyComposerResponderFocusPolicy(
+                keyboardMode: .system,
+                keyboardOwner: .terminal,
+                isTransientInputOwnerPresented: false
+            ).wantsFirstResponder
+        )
+        XCTAssertFalse(
+            GhosttyComposerResponderFocusPolicy(
+                keyboardMode: .hidden,
+                keyboardOwner: .composer,
+                isTransientInputOwnerPresented: false
+            ).wantsFirstResponder
+        )
+    }
+
+    func testComposerGivesUpKeyboardUnderPickerCameraAndViewer() {
+        XCTAssertFalse(
+            GhosttyComposerResponderFocusPolicy(
+                keyboardMode: .system,
+                keyboardOwner: .composer,
+                isTransientInputOwnerPresented: true
+            ).wantsFirstResponder,
+            "Wanting the keyboard under the viewer, the composer takes it back when markup ends and it covers the viewer."
+        )
     }
 }

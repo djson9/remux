@@ -2,38 +2,55 @@ import GhosttyKit
 import SwiftUI
 import UIKit
 
+/// What a pane's selection takes from the backend that keeps the pane's history, beyond what the pane's
+/// terminal holds.
+struct GhosttyTerminalSelectionSource {
+    /// Reads the selection; optional menu inspection suppresses result notices.
+    let readText: (_ surfaceID: UUID, _ reportResult: Bool) async -> String?
+    /// Expands an automatic selection; true authorizes destination inspection. False can still leave
+    /// a valid visible expansion for Copy. Refresh selection geometry regardless of the result.
+    let completeLink: (UUID, CGPoint, GhosttyLongPressSelection) async -> Bool
+}
+
 /// Hosts every visible pane in the active tmux window at its authoritative
 /// grid rectangle using one shared, unscaled cell metric.
 struct GhosttyCompositeViewportView: View {
     let surfaceLookup: GhosttyManagedSurfaceLookup
     let projection: GhosttyTerminalViewportPresentationProjection
+    /// The terminal's size, which the area this view is given may be shorter than, as while the keyboard or the
+    /// composer covers the bottom of the screen; nil to fill the area.
+    var canvasSize: CGSize? = nil
+    /// Called when the user scrolls a pane or the popup back, toward older content.
+    var onScrollBack: (() -> Void)? = nil
     let terminalTheme: TerminalTheme
     let trackpadDriver: GhosttyKeyboardCursorTrackpadDriver
     let onSurfaceTap: ((UUID, Bool) -> Void)?
     let onPreviewSelection: ((UUID, TerminalPreviewCandidate) -> Void)?
     let onWindowSwipe: ((GhosttyRuntimeSelectionDirection) -> Void)?
     let sendKeyEventToSurface: (GhosttySurfaceKeyEvent, UUID) -> Bool
-    let onTrackpadFeedbackChange: (GhosttyKeyboardCursorTrackpad.FeedbackState) -> Void
     let isMouseCaptured: (UUID) -> Bool
     let submitMouseButton: ((UUID, GhosttySurfaceMouseButtonEvent) -> GhosttyMouseInputSubmissionOutcome)?
     let submitMousePosition: ((UUID, CGPoint, GhosttySurfaceKeyEvent.Mods) -> GhosttyMouseInputSubmissionOutcome)?
     let submitMouseScroll: ((UUID, GhosttySurfaceMouseScrollEvent) -> GhosttyMouseInputSubmissionOutcome)?
+    let selectionSource: GhosttyTerminalSelectionSource?
 
     var body: some View {
         GhosttyCompositeViewportRepresentable(
             surfaceLookup: surfaceLookup,
             projection: projection,
+            canvasSize: canvasSize,
+            onScrollBack: onScrollBack,
             terminalTheme: terminalTheme,
             trackpadDriver: trackpadDriver,
             onSurfaceTap: onSurfaceTap,
             onPreviewSelection: onPreviewSelection,
             onWindowSwipe: onWindowSwipe,
             sendKeyEventToSurface: sendKeyEventToSurface,
-            onTrackpadFeedbackChange: onTrackpadFeedbackChange,
             isMouseCaptured: isMouseCaptured,
             submitMouseButton: submitMouseButton,
             submitMousePosition: submitMousePosition,
-            submitMouseScroll: submitMouseScroll
+            submitMouseScroll: submitMouseScroll,
+            selectionSource: selectionSource
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -42,34 +59,35 @@ struct GhosttyCompositeViewportView: View {
 private struct GhosttyCompositeViewportRepresentable: UIViewRepresentable {
     let surfaceLookup: GhosttyManagedSurfaceLookup
     let projection: GhosttyTerminalViewportPresentationProjection
+    let canvasSize: CGSize?
+    let onScrollBack: (() -> Void)?
     let terminalTheme: TerminalTheme
     let trackpadDriver: GhosttyKeyboardCursorTrackpadDriver
     let onSurfaceTap: ((UUID, Bool) -> Void)?
     let onPreviewSelection: ((UUID, TerminalPreviewCandidate) -> Void)?
     let onWindowSwipe: ((GhosttyRuntimeSelectionDirection) -> Void)?
     let sendKeyEventToSurface: (GhosttySurfaceKeyEvent, UUID) -> Bool
-    let onTrackpadFeedbackChange: (GhosttyKeyboardCursorTrackpad.FeedbackState) -> Void
     let isMouseCaptured: (UUID) -> Bool
     let submitMouseButton: ((UUID, GhosttySurfaceMouseButtonEvent) -> GhosttyMouseInputSubmissionOutcome)?
     let submitMousePosition: ((UUID, CGPoint, GhosttySurfaceKeyEvent.Mods) -> GhosttyMouseInputSubmissionOutcome)?
     let submitMouseScroll: ((UUID, GhosttySurfaceMouseScrollEvent) -> GhosttyMouseInputSubmissionOutcome)?
+    let selectionSource: GhosttyTerminalSelectionSource?
 
-    func makeUIView(context: Context) -> GhosttyCompositeViewportContainerView {
-        let view = GhosttyCompositeViewportContainerView()
-        view.backgroundColor = terminalTheme.terminalBackgroundUIColor
-        view.updateSelectionHandleStyle(
-            terminalTheme.terminalChromeStyle,
-            separatorColor: terminalTheme.terminalCompositeSeparatorUIColor
-        )
-        return view
+    func makeUIView(context: Context) -> GhosttyCompositeViewportHostView {
+        let host = GhosttyCompositeViewportHostView()
+        host.backgroundColor = terminalTheme.terminalBackgroundUIColor
+        host.viewport.backgroundColor = terminalTheme.terminalBackgroundUIColor
+        host.viewport.updateSeparatorColor(terminalTheme.terminalCompositeSeparatorUIColor)
+        return host
     }
 
-    func updateUIView(_ view: GhosttyCompositeViewportContainerView, context: Context) {
+    func updateUIView(_ host: GhosttyCompositeViewportHostView, context: Context) {
+        host.backgroundColor = terminalTheme.terminalBackgroundUIColor
+        host.canvasSize = canvasSize
+        let view = host.viewport
+        view.onScrollBack = onScrollBack
         view.backgroundColor = terminalTheme.terminalBackgroundUIColor
-        view.updateSelectionHandleStyle(
-            terminalTheme.terminalChromeStyle,
-            separatorColor: terminalTheme.terminalCompositeSeparatorUIColor
-        )
+        view.updateSeparatorColor(terminalTheme.terminalCompositeSeparatorUIColor)
         view.update(
             projection: projection,
             surfaceLookup: surfaceLookup,
@@ -78,19 +96,179 @@ private struct GhosttyCompositeViewportRepresentable: UIViewRepresentable {
             onPreviewSelection: onPreviewSelection,
             onWindowSwipe: onWindowSwipe,
             sendKeyEventToSurface: sendKeyEventToSurface,
-            onTrackpadFeedbackChange: onTrackpadFeedbackChange,
             isMouseCaptured: isMouseCaptured,
             submitMouseButton: submitMouseButton,
             submitMousePosition: submitMousePosition,
-            submitMouseScroll: submitMouseScroll
+            submitMouseScroll: submitMouseScroll,
+            selectionSource: selectionSource
         )
     }
 
     static func dismantleUIView(
-        _ view: GhosttyCompositeViewportContainerView,
+        _ host: GhosttyCompositeViewportHostView,
         coordinator: ()
     ) {
-        view.dismantle()
+        host.viewport.dismantle()
+    }
+}
+
+/// How far the terminal's canvas moves up inside an area shorter than it, as while the keyboard or the composer covers
+/// the bottom of the screen. Worked out afresh when the area, the canvas or the surface taking the input changes: just
+/// far enough that `keptLine`, the bottom of the input surface's cursor row or of what is drawn below it, is above the
+/// area's bottom edge, but never so far that the cursor's row leaves the top. As output arrives the canvas follows what
+/// is drawn lower, and holds while up to `heldRows` rows leave the bottom, such as an agent's hints or status line
+/// under its input, so rows that come and go there don't move the whole picture each time; a bigger change works it
+/// out afresh. While the input surface shows its history there is no line to keep and the canvas rests: the area hides
+/// only its bottom, which scrolling toward the live rows brings up. On whole pixels, so the picture isn't resampled.
+struct GhosttyKeyboardSlide: Equatable {
+    /// What a slide is worked out from, in the canvas's points.
+    struct Inputs: Equatable {
+        /// The surface taking the input, by its renderer's layer; nil without one.
+        var surface: ObjectIdentifier?
+        var areaHeight: CGFloat
+        var canvasHeight: CGFloat
+        /// The line kept above the area's bottom edge; nil keeps the canvas's bottom.
+        var keptLine: CGFloat?
+        /// How far the cursor's row is below the grid's top, which a move up doesn't exceed; nil without a cursor.
+        var cursorRoom: CGFloat?
+        /// A row's height, the unit of `heldRows`.
+        var rowHeight: CGFloat
+        /// Whether the input surface shows its history, above its live rows.
+        var isScrolledBack: Bool
+        var scale: CGFloat
+    }
+
+    /// How many rows may leave the bottom without bringing the canvas back down. Replayed on recordings of real agents
+    /// and of a shell, 2 gave the fewest moves among holds that never leave a row drawn below the input covered.
+    static let heldRows: CGFloat = 2
+
+    /// How far the canvas moves up.
+    let pan: CGFloat
+    /// What it was worked out from.
+    let inputs: Inputs
+
+    /// The slide for `inputs`, following on from `previous`, the slide shown.
+    static func next(after previous: Self?, inputs: Inputs) -> Self {
+        let covered = inputs.canvasHeight - inputs.areaHeight
+        guard covered > 0, !inputs.isScrolledBack else { return Self(pan: 0, inputs: inputs) }
+        let scale = max(inputs.scale, 1)
+        let limit = (min(covered, inputs.cursorRoom ?? covered) * scale).rounded(.down) / scale
+        let fresh = min(
+            (max((inputs.keptLine ?? inputs.canvasHeight) - inputs.areaHeight, 0) * scale).rounded() / scale,
+            limit
+        )
+        guard let previous,
+              previous.inputs.surface == inputs.surface,
+              previous.inputs.areaHeight == inputs.areaHeight,
+              previous.inputs.canvasHeight == inputs.canvasHeight
+        else { return Self(pan: fresh, inputs: inputs) }
+        let held = min(previous.pan, limit)
+        let isWithinHeldRows = held - fresh <= heldRows * inputs.rowHeight + 0.5 / scale
+        return Self(pan: isWithinHeldRows ? max(fresh, held) : fresh, inputs: inputs)
+    }
+}
+
+/// Shows the composite viewport in the terminal area, which clips it. The viewport keeps the canvas size, the
+/// terminal's, and moves up as `GhosttyKeyboardSlide` describes while the area is shorter, as while the keyboard or
+/// the composer covers the bottom of the screen.
+///
+/// A change of the area's size moves it in this view's layout, run as soon as the size is set, so inside the
+/// keyboard's animation that sets it: the viewport moves with the keyboard and the toolbar on it. A move for new rows,
+/// for the input surface returning to its live rows, for a pane moving, or for another surface taking the input, is
+/// immediate, as a terminal scrolls.
+private final class GhosttyCompositeViewportHostView: UIView {
+    let viewport = GhosttyCompositeViewportContainerView()
+    var canvasSize: CGSize? {
+        didSet {
+            guard canvasSize != oldValue else { return }
+            setNeedsLayout()
+        }
+    }
+    /// The slide shown.
+    private var slide: GhosttyKeyboardSlide?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        addSubview(viewport)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    // The area's size is set inside the keyboard's animation, but on a phone the layout pass it asks for runs later,
+    // outside it, where the canvas's move would be a jump. So the canvas is laid out at once, inside the animation the
+    // size change runs in, as UIKit resizes autoresizing subviews.
+    override var frame: CGRect {
+        didSet { layOutForSizeChange(from: oldValue.size, to: frame.size) }
+    }
+
+    override var bounds: CGRect {
+        didSet { layOutForSizeChange(from: oldValue.size, to: bounds.size) }
+    }
+
+    private func layOutForSizeChange(from oldSize: CGSize, to newSize: CGSize) {
+        guard oldSize != newSize else { return }
+        setNeedsLayout()
+        layoutIfNeeded()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let size = canvasSize ?? bounds.size
+        let pan = updateSlide(canvasHeight: size.height, reason: "layout")
+        viewport.frame = CGRect(origin: CGPoint(x: 0, y: -pan), size: size)
+        // The input surface only moves the canvas while the area covers part of it.
+        let isCovered = bounds.height < size.height
+        if isCovered != (viewport.onSlideInputChange != nil) {
+            viewport.onSlideInputChange = isCovered ? { [weak self] in self?.followSlideInputs() } : nil
+        }
+    }
+
+    private func followSlideInputs() {
+        let previousPan = slide?.pan
+        let wasScrolledBack = slide?.inputs.isScrolledBack ?? false
+        let pan = updateSlide(canvasHeight: viewport.bounds.height, reason: "input")
+        guard pan != previousPan else { return }
+        // Scrolling into history lowers the keyboard, which starts moving a few frames later: the canvas comes down to
+        // rest over the keyboard's own time instead of jumping ahead of it. Every other move is immediate, as a
+        // terminal scrolls.
+        if slide?.inputs.isScrolledBack == true, !wasScrolledBack {
+            UIView.animate(
+                withDuration: Self.restDuration,
+                delay: 0,
+                options: [.beginFromCurrentState, .curveEaseInOut]
+            ) {
+                self.viewport.frame.origin.y = -pan
+            }
+        } else {
+            UIView.performWithoutAnimation {
+                viewport.frame.origin.y = -pan
+            }
+        }
+    }
+
+    /// The system keyboard's own show and hide time.
+    private static let restDuration: TimeInterval = 0.25
+
+    private func updateSlide(canvasHeight: CGFloat, reason: String) -> CGFloat {
+        let scale = max(window?.screen.scale ?? traitCollection.displayScale, 1)
+        let inputs = viewport.keyboardSlideInputs(areaHeight: bounds.height, canvasHeight: canvasHeight, scale: scale)
+        let previousPan = slide?.pan
+        let next = GhosttyKeyboardSlide.next(after: slide, inputs: inputs)
+        slide = next
+        if GhosttyRuntimeTrace.tmuxViewportEnabled {
+            GhosttyRuntimeTrace.tmuxViewport(
+                "viewport.slide reason=\(reason) area=\(inputs.areaHeight) canvas=\(inputs.canvasHeight) "
+                    + "surface=\(inputs.surface.map { String(UInt(bitPattern: $0.hashValue), radix: 16) } ?? "none") "
+                    + "held=\(inputs.isScrolledBack) line=\(inputs.keptLine.map { "\($0)" } ?? "nil") "
+                    + "room=\(inputs.cursorRoom.map { "\($0)" } ?? "nil") row=\(inputs.rowHeight) "
+                    + "pan=\(next.pan) previous=\(previousPan.map { "\($0)" } ?? "nil")"
+            )
+        }
+        return next.pan
     }
 }
 
@@ -101,7 +279,10 @@ private final class GhosttyCompositeViewportContainerView: UIView,
     private var surfaceLookup = GhosttyManagedSurfaceLookup.empty
     private var projection = GhosttyTerminalViewportPresentationProjection.empty
     private var containersBySurfaceID: [UUID: GhosttyPaneScrollContainerView] = [:]
-    private var focusedSeparatorColor = UIColor.clear.cgColor
+    /// The panes' lines, behind the panes.
+    private let linesView = GhosttyPaneLinesUIView()
+    /// The backend's popup, in front of the panes while it shows, and behind the selection's handles.
+    private let popupView = GhosttyTerminalPopupFrameView()
     private var separatorColor = UIColor.clear
     private var trackpadDriver: GhosttyKeyboardCursorTrackpadDriver?
 
@@ -109,19 +290,48 @@ private final class GhosttyCompositeViewportContainerView: UIView,
     private var onPreviewSelection: ((UUID, TerminalPreviewCandidate) -> Void)?
     private var onWindowSwipe: ((GhosttyRuntimeSelectionDirection) -> Void)?
     private var sendKeyEventToSurface: ((GhosttySurfaceKeyEvent, UUID) -> Bool)?
-    private var onTrackpadFeedbackChange: ((GhosttyKeyboardCursorTrackpad.FeedbackState) -> Void)?
     private var isMouseCaptured: (UUID) -> Bool = { _ in false }
     private var submitMouseButton: ((UUID, GhosttySurfaceMouseButtonEvent) -> GhosttyMouseInputSubmissionOutcome)?
     private var submitMousePosition: ((UUID, CGPoint, GhosttySurfaceKeyEvent.Mods) -> GhosttyMouseInputSubmissionOutcome)?
     private var submitMouseScroll: ((UUID, GhosttySurfaceMouseScrollEvent) -> GhosttyMouseInputSubmissionOutcome)?
+    private var selectionSource: GhosttyTerminalSelectionSource?
+
+    /// Called on the main thread when what the keyboard slide works from changes: the input surface's renderer
+    /// publishes different rows, the surface starts or stops showing its history, a pane moves, or another surface
+    /// takes the input. Observed while set.
+    var onSlideInputChange: (() -> Void)? {
+        didSet { observeSlideInputs(notifying: false) }
+    }
+    private var inputRowsObserver: GhosttyFrameRowsObserver?
+    private var isInputScrolledBack = false
+    /// Called when the user scrolls a pane or the popup back, toward older content.
+    var onScrollBack: (() -> Void)?
 
     private var activePanAxis: GhosttySurfacePanGesture.Axis?
     private var didNavigateForActivePan = false
     private weak var localSelectionSurface: GhosttyManagedSurface?
     private weak var localSelectionControlSurface: GhosttyKitControlSurface?
     private var longPressOriginalPoint: CGPoint?
+    /// The pane a terminal drag sends arrows to, through its re-grip window.
+    private weak var arrowSurface: GhosttyManagedSurface?
     private var selectionSnapshot = GhosttyLocalSelectionSnapshot.inactive
     private var previewSelectionContext = TerminalPreviewSelectionContext()
+    private var selectionMenuPreparation: Task<Void, Never>?
+    private var selectionGeneration: UInt64 = 0
+    private var preparedSelection: (context: SelectionMenuContext, text: String)?
+
+    /// History endpoints identify a server selection; the visible text also protects local selections
+    /// and the explicit hyperlink context from being reused after output or an edit.
+    private struct SelectionMenuContext {
+        let generation: UInt64
+        let surface: GhosttyManagedSurface
+        let control: GhosttyKitControlSurface
+        let history: GhosttyHistorySelection?
+        let visibleText: String
+        let preview: TerminalPreviewSelectionContext
+
+        var explicitTarget: String? { preview.explicitTarget(for: visibleText) }
+    }
 
     private lazy var startSelectionHandle = makeSelectionHandle(
         endpoint: GHOSTTY_TERMINAL_SURFACE_SELECTION_ENDPOINT_START
@@ -161,20 +371,36 @@ private final class GhosttyCompositeViewportContainerView: UIView,
         return recognizer
     }()
 
+    /// Inside the re-grip window after a drag that sent arrows, a touch carries on at once, without the hold, so it
+    /// begins on touch-down and keeps scrolling and the tap out of it.
+    private lazy var arrowRegripRecognizer: UILongPressGestureRecognizer = {
+        let recognizer = UILongPressGestureRecognizer(
+            target: self,
+            action: #selector(handleArrowRegrip(_:))
+        )
+        recognizer.minimumPressDuration = 0
+        recognizer.cancelsTouchesInView = false
+        recognizer.delegate = self
+        return recognizer
+    }()
+
     private lazy var selectionEditMenuInteraction = UIEditMenuInteraction(delegate: self)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         clipsToBounds = true
-        contentMode = .redraw
+        addSubview(linesView)
         panRecognizer.delegate = self
         surfaceTapRecognizer.require(toFail: selectionLongPressRecognizer)
+        surfaceTapRecognizer.require(toFail: arrowRegripRecognizer)
         addGestureRecognizer(panRecognizer)
         addGestureRecognizer(selectionLongPressRecognizer)
+        addGestureRecognizer(arrowRegripRecognizer)
         addGestureRecognizer(surfaceTapRecognizer)
         addInteraction(selectionEditMenuInteraction)
         addSubview(startSelectionHandle)
         addSubview(endSelectionHandle)
+        popupView.terminal.onScrollBack = { [weak self] in self?.onScrollBack?() }
     }
 
     @available(*, unavailable)
@@ -198,23 +424,10 @@ private final class GhosttyCompositeViewportContainerView: UIView,
         return handle.hitTest(convert(point, to: handle), with: event)
     }
 
-    func updateSelectionHandleStyle(
-        _ style: GhosttyTerminalChromeStyle,
-        separatorColor: UIColor
-    ) {
-        let fillColor = UIColor(style.accent)
-        let borderColor = UIColor(style.accentForeground).cgColor
-        let styleChanged = focusedSeparatorColor != fillColor.cgColor
-            || !self.separatorColor.isEqual(separatorColor)
-            || startSelectionHandle.layer.borderColor != borderColor
-        guard styleChanged else { return }
-        focusedSeparatorColor = fillColor.cgColor
+    func updateSeparatorColor(_ separatorColor: UIColor) {
+        guard !self.separatorColor.isEqual(separatorColor) else { return }
         self.separatorColor = separatorColor
-        startSelectionHandle.backgroundColor = fillColor
-        endSelectionHandle.backgroundColor = fillColor
-        startSelectionHandle.layer.borderColor = borderColor
-        endSelectionHandle.layer.borderColor = borderColor
-        setNeedsDisplay()
+        flushLayoutIfPossible()
     }
 
     func update(
@@ -225,13 +438,12 @@ private final class GhosttyCompositeViewportContainerView: UIView,
         onPreviewSelection: ((UUID, TerminalPreviewCandidate) -> Void)?,
         onWindowSwipe: ((GhosttyRuntimeSelectionDirection) -> Void)?,
         sendKeyEventToSurface: @escaping (GhosttySurfaceKeyEvent, UUID) -> Bool,
-        onTrackpadFeedbackChange: @escaping (GhosttyKeyboardCursorTrackpad.FeedbackState) -> Void,
         isMouseCaptured: @escaping (UUID) -> Bool,
         submitMouseButton: ((UUID, GhosttySurfaceMouseButtonEvent) -> GhosttyMouseInputSubmissionOutcome)?,
         submitMousePosition: ((UUID, CGPoint, GhosttySurfaceKeyEvent.Mods) -> GhosttyMouseInputSubmissionOutcome)?,
-        submitMouseScroll: ((UUID, GhosttySurfaceMouseScrollEvent) -> GhosttyMouseInputSubmissionOutcome)?
+        submitMouseScroll: ((UUID, GhosttySurfaceMouseScrollEvent) -> GhosttyMouseInputSubmissionOutcome)?,
+        selectionSource: GhosttyTerminalSelectionSource?
     ) {
-        let topologyChanged = self.projection != projection
         self.projection = projection
         self.surfaceLookup = surfaceLookup
         self.trackpadDriver = trackpadDriver
@@ -239,20 +451,19 @@ private final class GhosttyCompositeViewportContainerView: UIView,
         self.onPreviewSelection = onPreviewSelection
         self.onWindowSwipe = onWindowSwipe
         self.sendKeyEventToSurface = sendKeyEventToSurface
-        self.onTrackpadFeedbackChange = onTrackpadFeedbackChange
         self.isMouseCaptured = isMouseCaptured
         self.submitMouseButton = submitMouseButton
         self.submitMousePosition = submitMousePosition
         self.submitMouseScroll = submitMouseScroll
-
-        if topologyChanged {
-            setNeedsDisplay()
-        }
+        self.selectionSource = selectionSource
 
         if activePanAxis == .horizontal, !projection.canNavigateWindows {
             resetActivePanState()
         }
         syncVisibleSurfaces()
+        if let arrowSurface, !isShown(arrowSurface) {
+            cancelArrowGesture()
+        }
         if localSelectionSurface != nil {
             if exactLocalSelectionSurface() == nil {
                 cancelLocalSelectionInteraction()
@@ -264,31 +475,35 @@ private final class GhosttyCompositeViewportContainerView: UIView,
             restoreLocalSelectionIfPresent()
         }
         flushLayoutIfPossible()
+        // After the panes and the popup are placed, so a surface taking the input is measured where it shows.
+        observeSlideInputs(notifying: true)
     }
 
     func dismantle() {
         disableInteractions()
         resetActivePanState()
+        onSlideInputChange = nil
         for container in containersBySurfaceID.values {
             retire(container: container)
         }
         containersBySurfaceID.removeAll()
+        retirePopup()
         surfaceLookup = .empty
         projection = .empty
-
     }
 
     private func disableInteractions() {
+        cancelArrowGesture()
         cancelLocalSelectionInteraction()
         onSurfaceTap = nil
         onPreviewSelection = nil
         onWindowSwipe = nil
         sendKeyEventToSurface = nil
-        onTrackpadFeedbackChange = nil
         isMouseCaptured = { _ in false }
         submitMouseButton = nil
         submitMousePosition = nil
         submitMouseScroll = nil
+        selectionSource = nil
         trackpadDriver = nil
     }
 
@@ -296,92 +511,6 @@ private final class GhosttyCompositeViewportContainerView: UIView,
         super.layoutSubviews()
         layoutVisibleSurfaces()
         layoutSelectionHandles()
-    }
-
-    override func draw(_ rect: CGRect) {
-        super.draw(rect)
-
-        let visiblePanes = projection.panes.filter { $0.visibleFrame != nil }
-        guard visiblePanes.count > 1,
-              let grid = projection.windowGrid,
-              let cell = projection.cellMetrics,
-              let layout = GhosttyCompositeViewportLayout(
-                  bounds: bounds,
-                  grid: grid,
-                  cellMetrics: cell
-              ),
-              let context = UIGraphicsGetCurrentContext()
-        else { return }
-
-        let canvas = CGRect(origin: layout.origin, size: layout.canvasSize)
-        let separatorLineWidth: CGFloat = 1
-        let focusedSeparatorLineWidth: CGFloat = 2
-        let separators = GhosttyPaneSeparatorLayout.segments(
-            for: visiblePanes.compactMap { pane in
-                pane.visibleFrame.map {
-                    GhosttyPaneSeparatorLayout.Pane(id: pane.id, frame: $0)
-                }
-            }
-        )
-        let separatorPath = CGMutablePath()
-        for separator in separators {
-            addSeparator(
-                to: separatorPath,
-                frame: separator.frame(
-                    origin: layout.origin,
-                    cellSize: layout.cellSize,
-                    lineWidth: separatorLineWidth
-                ),
-                clippedTo: canvas
-            )
-        }
-
-        context.setAllowsAntialiasing(false)
-        context.setShouldAntialias(false)
-        context.setFillColor(separatorColor.cgColor)
-        context.addPath(separatorPath)
-        context.fillPath()
-
-        let focusedPaneID = visiblePanes.first(where: \.isFocused)?.id
-        let focusedPath = CGMutablePath()
-        for separator in separators {
-            guard let range = separator.focusedRange(
-                focusedPaneID: focusedPaneID,
-                paneCount: visiblePanes.count
-            ) else { continue }
-            addSeparator(
-                to: focusedPath,
-                frame: separator.frame(
-                    origin: layout.origin,
-                    cellSize: layout.cellSize,
-                    lineWidth: focusedSeparatorLineWidth,
-                    range: range
-                ),
-                clippedTo: canvas
-            )
-        }
-        context.setFillColor(focusedSeparatorColor)
-        context.addPath(focusedPath)
-        context.fillPath()
-    }
-
-    private func addSeparator(
-        to path: CGMutablePath,
-        frame: CGRect,
-        clippedTo canvas: CGRect
-    ) {
-        let clipped = frame.intersection(canvas)
-        guard !clipped.isNull, !clipped.isEmpty else { return }
-
-        let scale = effectiveScale
-        let pixelAligned = CGRect(
-            x: (clipped.minX * scale).rounded() / scale,
-            y: (clipped.minY * scale).rounded() / scale,
-            width: max((clipped.width * scale).rounded() / scale, 1 / scale),
-            height: max((clipped.height * scale).rounded() / scale, 1 / scale)
-        ).intersection(canvas)
-        guard !pixelAligned.isNull, !pixelAligned.isEmpty else { return }
-        path.addRect(pixelAligned)
     }
 
     private func syncVisibleSurfaces() {
@@ -415,12 +544,12 @@ private final class GhosttyCompositeViewportContainerView: UIView,
                 }
                 continue
             }
-            let container = containersBySurfaceID[pane.id] ?? GhosttyPaneScrollContainerView()
+            let container = containersBySurfaceID[pane.id] ?? makePaneContainer()
             containersBySurfaceID[pane.id] = container
             container.backgroundColor = .clear
             _ = container.update(
                 surface: surface,
-                displayScale: effectiveScale,
+                displayScale: paneDisplayScale,
                 submitRouteForwardedMouseScroll: submitMouseScroll,
                 submitRouteForwardedMousePosition: submitMousePosition
             )
@@ -429,8 +558,99 @@ private final class GhosttyCompositeViewportContainerView: UIView,
                 addSubview(container)
             }
         }
+        syncPopup()
         bringSubviewToFront(startSelectionHandle)
         bringSubviewToFront(endSelectionHandle)
+    }
+
+    /// The surface that takes the terminal's input and shows its cursor: the popup's while one shows, otherwise the
+    /// focused pane's.
+    private var inputSurface: GhosttyManagedSurface? {
+        guard let id = projection.popup?.id ?? projection.focusedSurfaceID else { return nil }
+        guard let surface = surfaceLookup.managedSurface(for: id), isShown(surface) else { return nil }
+        return surface
+    }
+
+    private func observeSlideInputs(notifying: Bool) {
+        let layer = onSlideInputChange == nil
+            ? nil
+            : inputSurface.flatMap { GhosttyIOSurfaceFrame.rendererLayer(in: $0.view.layer) }
+        guard inputRowsObserver?.layer !== layer else { return }
+        inputRowsObserver = layer.map {
+            GhosttyFrameRowsObserver(layer: $0) { [weak self] in self?.onSlideInputChange?() }
+        }
+        isInputScrolledBack = inputSurface?.scrollState.isScrolledBack ?? false
+        if notifying { onSlideInputChange?() }
+    }
+
+    private func makePaneContainer() -> GhosttyPaneScrollContainerView {
+        let container = GhosttyPaneScrollContainerView()
+        container.onSurfaceScrollStateChange = { [weak self] in self?.noteInputScrollStateChange() }
+        container.onScrollBack = { [weak self] in self?.onScrollBack?() }
+        return container
+    }
+
+    /// Returning to the live rows, or leaving them, can leave the published rows as they were, as for a program that
+    /// hides its cursor with output down to the last row: the slide hears of it here.
+    private func noteInputScrollStateChange() {
+        guard onSlideInputChange != nil else { return }
+        let isScrolledBack = inputSurface?.scrollState.isScrolledBack ?? false
+        guard isScrolledBack != isInputScrolledBack else { return }
+        isInputScrolledBack = isScrolledBack
+        onSlideInputChange?()
+    }
+
+    /// What the keyboard slide works from, in this view's coordinates for a canvas `canvasHeight` high, from the rows
+    /// GhosttyKit published with the input surface's frame on screen. The kept line is the bottom of the cursor's row
+    /// or of the lowest row with anything drawn on it, whichever is lower, lowered by the margin between the grid's
+    /// last row and the canvas's bottom, so a last row in use keeps the whole canvas in view. Without a frame showing
+    /// anything, there is no line to keep.
+    func keyboardSlideInputs(
+        areaHeight: CGFloat,
+        canvasHeight: CGFloat,
+        scale: CGFloat
+    ) -> GhosttyKeyboardSlide.Inputs {
+        var inputs = GhosttyKeyboardSlide.Inputs(
+            surface: nil,
+            areaHeight: areaHeight,
+            canvasHeight: canvasHeight,
+            keptLine: nil,
+            cursorRoom: nil,
+            rowHeight: 0,
+            isScrolledBack: false,
+            scale: scale
+        )
+        guard areaHeight < canvasHeight,
+              let surface = inputSurface,
+              let layer = GhosttyIOSurfaceFrame.rendererLayer(in: surface.view.layer)
+        else { return inputs }
+        inputs.surface = ObjectIdentifier(layer)
+        inputs.isScrolledBack = surface.scrollState.isScrolledBack
+        guard !inputs.isScrolledBack,
+              let grid = projection.windowGrid,
+              let cell = projection.cellMetrics,
+              let layout = GhosttyCompositeViewportLayout(
+                  bounds: CGRect(x: 0, y: 0, width: bounds.width, height: canvasHeight),
+                  grid: grid,
+                  cellMetrics: cell
+              ),
+              let rows = GhosttyIOSurfaceFrame.publishedRows(in: layer)
+        else { return inputs }
+        inputs.rowHeight = layout.cellSize.height
+        let cursor = rows.cursor.map {
+            layer.convert(CGRect(x: 0, y: $0.lowerBound, width: 1, height: $0.upperBound - $0.lowerBound), to: self.layer)
+        }
+        let contentBottom = rows.contentBottom.map {
+            layer.convert(CGRect(x: 0, y: $0 - 1, width: 1, height: 1), to: self.layer)
+        }
+        guard let lowest = [cursor, contentBottom].compactMap({ $0?.maxY }).max() else { return inputs }
+        // The grid's padding below its last row, under a row: a grid shorter than the canvas by more, as while a
+        // resize waits for the server, leaves empty canvas below it that isn't kept in view.
+        let belowGrid = max(canvasHeight - layout.origin.y - layout.canvasSize.height, 0)
+        let bottomMargin = belowGrid < layout.cellSize.height ? belowGrid : 0
+        inputs.keptLine = lowest + bottomMargin
+        inputs.cursorRoom = cursor.map { max($0.minY - layout.origin.y, 0) }
+        return inputs
     }
 
     private func retire(container: GhosttyPaneScrollContainerView) {
@@ -438,10 +658,36 @@ private final class GhosttyCompositeViewportContainerView: UIView,
         container.removeFromSuperview()
     }
 
+    /// The backend's popup covers the panes and takes every touch on the terminal area, as Herdr's client
+    /// gives a popup every click. Its terminal is a surface as a pane's is, so a touch and a selection on it
+    /// work as on a pane.
+    private func syncPopup() {
+        guard let popup = projection.popup else {
+            retirePopup()
+            return
+        }
+        popupView.show(
+            popup,
+            surface: surfaceLookup.managedSurface(for: popup.id),
+            displayScale: paneDisplayScale,
+            submitScroll: submitMouseScroll,
+            submitPointer: submitMousePosition
+        )
+        if popupView.superview !== self { addSubview(popupView) }
+        bringSubviewToFront(popupView)
+    }
+
+    private func retirePopup() {
+        guard popupView.superview != nil else { return }
+        popupView.dismantle()
+        popupView.removeFromSuperview()
+    }
+
     private func layoutVisibleSurfaces() {
         let startedAt = GhosttyRuntimeTrace.perfEnabled
             ? GhosttyRuntimeTrace.nowNanos()
             : nil
+        let inks = GhosttyPaneLinesUIView.Inks(separator: separatorColor, focus: RemuxAccent.uiFill)
         guard let grid = projection.windowGrid,
               let cell = projection.cellMetrics,
               let layout = GhosttyCompositeViewportLayout(
@@ -449,22 +695,50 @@ private final class GhosttyCompositeViewportContainerView: UIView,
                   grid: grid,
                   cellMetrics: cell
               )
-        else { return }
-        var changed = false
-        for pane in projection.panes {
-            guard let visibleFrame = pane.visibleFrame,
-                  let container = containersBySurfaceID[pane.id]
-            else { continue }
-            let targetFrame = layout.frame(for: visibleFrame)
-            guard container.frame != targetFrame else { continue }
-            container.frame = targetFrame
-            changed = true
+        else {
+            linesView.update(lines: [], layout: nil, inks: inks)
+            UIView.performWithoutAnimation { placePopup() }
+            return
         }
+        var changed = false
+        // Pane frames are exact cell geometry. A layout pass can run inside another animation,
+        // such as the system keyboard's; animating a pane there leaves a position animation
+        // running that adds its offset to the next authoritative layout. Each moved pane also
+        // lays itself out here, so its own frames stay out of that animation too.
+        UIView.performWithoutAnimation {
+            // Behind the panes, their lines take the grid's canvas the same way (`GhosttyPaneLinesUIView`).
+            linesView.frame = CGRect(origin: layout.origin, size: layout.canvasSize)
+            linesView.update(lines: projection.paneLines, layout: layout, inks: inks)
+            for pane in projection.panes {
+                guard let visibleFrame = pane.visibleFrame,
+                      let container = containersBySurfaceID[pane.id]
+                else { continue }
+                let targetFrame = layout.frame(for: visibleFrame)
+                guard container.frame != targetFrame else { continue }
+                container.frame = targetFrame
+                container.layoutIfNeeded()
+                changed = true
+            }
+            placePopup()
+        }
+        // A pane's rows are measured from its own top, so a pane that moves keeps them: the slide hears of it here.
+        if changed { onSlideInputChange?() }
         if let startedAt {
             GhosttyRuntimeTrace.perf(
                 "viewport.layout bounds=\(ghosttyDiagnosticRect(bounds)) panes=\(containersBySurfaceID.count) changed=\(changed) elapsed_ms=\(GhosttyRuntimeTrace.elapsedMilliseconds(from: startedAt))"
             )
         }
+    }
+
+    private func placePopup() {
+        guard popupView.superview === self else { return }
+        popupView.frame = bounds
+        // A popup's frame draws the focus ink as the separator.
+        popupView.place(
+            cellMetrics: projection.cellMetrics,
+            inks: GhosttyPaneLinesUIView.Inks(separator: separatorColor, focus: separatorColor),
+            background: backgroundColor ?? .clear
+        )
     }
 
     private func flushLayoutIfPossible() {
@@ -485,20 +759,27 @@ private final class GhosttyCompositeViewportContainerView: UIView,
         case .ended:
             endTerminalLongPress()
         case .cancelled, .failed:
+            cancelArrowGesture()
             reconcileLocalSelectionAfterLongPress()
         case .possible:
             break
         @unknown default:
+            cancelArrowGesture()
             cancelLocalSelectionInteraction()
         }
     }
 
     private func beginTerminalLongPress(_ recognizer: UILongPressGestureRecognizer) {
         guard let driver = trackpadDriver,
-              let (_, surface, _) = visibleSurface(
+              let (surfaceID, surface, _) = visibleSurface(
                   at: recognizer.location(in: self)
               )
         else { return }
+        // A hold makes its pane the one in use, as a tap does, so the arrows a drag sends and the typing after
+        // it go to the pane under the thumb. A popup takes input already.
+        if surfaceID != projection.focusedSurfaceID, surfaceID != projection.popup?.id {
+            onSurfaceTap?(surfaceID, false)
+        }
 
         cancelLocalSelectionInteraction()
         localSelectionSurface = surface
@@ -507,27 +788,26 @@ private final class GhosttyCompositeViewportContainerView: UIView,
         surface.onLocalSelectionGeometryChange = { [weak self] in
             self?.refreshLocalSelectionGeometry()
         }
+        arrowSurface = surface
         driver.begin(
             owner: self,
-            at: recognizer.location(in: surface.view),
-            sendKeyEvent: { [weak self] event in
-                guard self?.exactLocalSelectionSurface() != nil else { return false }
-                return self?.sendKeyEventToSurface?(event, surface.id) == true
-            },
-            onFeedbackChange: { [weak self] state in
-                self?.onTrackpadFeedbackChange?(state)
+            at: recognizer.location(in: nil),
+            edges: window.map(GhosttyKeyboardCursorTrackpadDriver.edges(of:)),
+            source: .terminal,
+            sendKeyEvent: { [weak self, weak surface] event in
+                guard let self, let surface, self.isShown(surface) else { return false }
+                return self.sendKeyEventToSurface?(event, surface.id) == true
             }
         )
     }
 
     private func updateTerminalLongPress(_ recognizer: UILongPressGestureRecognizer) {
-        guard let driver = trackpadDriver,
-              let (surface, _) = exactLocalSelectionSurface()
-        else {
+        guard let driver = trackpadDriver, exactLocalSelectionSurface() != nil else {
+            cancelArrowGesture()
             cancelLocalSelectionInteraction()
             return
         }
-        _ = driver.update(owner: self, at: recognizer.location(in: surface.view))
+        driver.update(owner: self, at: recognizer.location(in: nil))
     }
 
     private func endTerminalLongPress() {
@@ -535,41 +815,113 @@ private final class GhosttyCompositeViewportContainerView: UIView,
             cancelLocalSelectionInteraction()
             return
         }
-        let didSteer = driver.end(owner: self)
-        guard didSteer == false else {
+        guard driver.end(owner: self) != .steered else {
             reconcileLocalSelectionAfterLongPress()
             return
         }
 
         guard let point = longPressOriginalPoint,
-              let (_, control) = exactLocalSelectionSurface()
+              let (surface, control) = exactLocalSelectionSurface()
         else {
             cancelLocalSelectionInteraction()
             return
         }
 
-        switch control.selectLink(at: point) {
+        switch surface.selectLink(at: point) {
         case .match(let snapshot, let explicitTarget):
             longPressOriginalPoint = nil
             previewSelectionContext.setAutomaticSelection(
                 visibleText: control.readSelection(),
                 explicitTarget: explicitTarget
             )
-            applySelectionOutcome(.snapshot(snapshot), presentMenu: true)
+            applySelectionOutcome(.snapshot(snapshot), presentMenu: false)
+            presentSelectionCopyMenu(completing: (point, explicitTarget == nil ? .link : .explicitLink))
         case .noMatch:
             longPressOriginalPoint = nil
             previewSelectionContext.selectionDidChange()
-            applySelectionOutcome(control.selectWord(at: point), presentMenu: true)
+            applySelectionOutcome(surface.selectWord(at: point), presentMenu: false)
+            presentSelectionCopyMenu(completing: (point, .word))
         case .unavailable:
             reconcileLocalSelectionAfterLongPress()
         }
     }
 
-    private func presentSelectionCopyMenu() {
+    private func invalidateSelectionMenu() {
+        selectionMenuPreparation?.cancel()
+        selectionMenuPreparation = nil
+        preparedSelection = nil
+        selectionGeneration &+= 1
+    }
+
+    private func selectionMenuContext() -> SelectionMenuContext? {
+        guard selectionSnapshot.isActive, let (surface, control) = exactLocalSelectionSurface(),
+              let text = control.readSelection(), !text.isEmpty
+        else { return nil }
+        return SelectionMenuContext(
+            generation: selectionGeneration, surface: surface, control: control,
+            history: surface.historySelection, visibleText: text, preview: previewSelectionContext
+        )
+    }
+
+    private func isCurrent(_ context: SelectionMenuContext) -> Bool {
+        guard context.generation == selectionGeneration, selectionSnapshot.isActive,
+              let (surface, control) = exactLocalSelectionSurface()
+        else { return false }
+        return surface === context.surface && control === context.control
+            && surface.historySelection == context.history
+            && control.readSelection() == context.visibleText
+            && previewSelectionContext == context.preview
+    }
+
+    private func menuSelectionText(for context: SelectionMenuContext) async -> String? {
+        guard !Task.isCancelled, isCurrent(context) else { return nil }
+        guard let source = selectionSource,
+              let text = await source.readText(context.surface.id, false), !text.isEmpty,
+              !Task.isCancelled, isCurrent(context)
+        else { return nil }
+        return text
+    }
+
+    /// Embedded destinations need no backend inspection. Plain-text targets use completed backend
+    /// text and refresh the existing menu once; dismissed or obsolete selections stay dismissed.
+    private func prepareSelectionMenu(completing link: (CGPoint, GhosttyLongPressSelection)?) {
+        invalidateSelectionMenu()
+        if selectionMenuContext()?.explicitTarget != nil { return }
+        guard let (surface, control) = exactLocalSelectionSurface(), let source = selectionSource else { return }
+        let generation = selectionGeneration
+        selectionMenuPreparation = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.selectionGeneration == generation { self.selectionMenuPreparation = nil }
+            }
+            let isComplete: Bool
+            if let link, !Task.isCancelled {
+                isComplete = await source.completeLink(surface.id, link.0, link.1)
+            } else {
+                isComplete = true
+            }
+            guard !Task.isCancelled, let self, self.selectionGeneration == generation,
+                  let (currentSurface, currentControl) = self.exactLocalSelectionSurface(),
+                  currentSurface === surface, currentControl === control
+            else { return }
+            self.applySelectionOutcome(surface.selectionSnapshot(), presentMenu: false)
+            self.selectionEditMenuInteraction.updateVisibleMenuPosition(animated: true)
+            guard isComplete else { return }
+            guard let context = self.selectionMenuContext() else { return }
+            guard let text = await self.menuSelectionText(for: context),
+                  !Task.isCancelled, self.isCurrent(context)
+            else { return }
+            self.preparedSelection = (context, text)
+            self.selectionEditMenuInteraction.reloadVisibleMenu()
+            self.selectionEditMenuInteraction.updateVisibleMenuPosition(animated: true)
+        }
+    }
+
+    private func presentSelectionCopyMenu(completing link: (CGPoint, GhosttyLongPressSelection)? = nil) {
         guard selectionSnapshot.isActive,
               exactLocalSelectionSurface() != nil,
               let anchor = selectionMenuAnchorHandle
         else { return }
+        prepareSelectionMenu(completing: link)
         selectionEditMenuInteraction.presentEditMenu(
             with: UIEditMenuConfiguration(
                 identifier: nil,
@@ -586,15 +938,19 @@ private final class GhosttyCompositeViewportContainerView: UIView,
 
     @objc
     private func handleSurfaceTap(_ recognizer: UITapGestureRecognizer) {
-        guard recognizer.state == .ended,
-              let (surfaceID, surface, container) = visibleSurface(
-                  at: recognizer.location(in: self)
-              )
-        else { return }
+        guard recognizer.state == .ended else { return }
+        let point = recognizer.location(in: self)
+        guard let (surfaceID, surface, container) = visibleSurface(at: point) else {
+            // The popup takes the input from a tap on its cells before its terminal draws there.
+            if let popup = projection.popup, popupView.terminalContains(convert(point, to: popupView)) {
+                onSurfaceTap?(popup.id, true)
+            }
+            return
+        }
 
         if selectionSnapshot.isActive,
-           let (_, control) = exactLocalSelectionSurface() {
-            _ = control.clearSelection()
+           let (selectionSurface, _) = exactLocalSelectionSurface() {
+            _ = selectionSurface.clearSelection()
             cancelLocalSelectionInteraction()
             return
         }
@@ -602,24 +958,23 @@ private final class GhosttyCompositeViewportContainerView: UIView,
         let visiblePaneCount = projection.panes.lazy.filter {
             $0.visibleFrame != nil
         }.count
-        let shouldShowKeyboard = visiblePaneCount == 1
+        let shouldShowKeyboard = surfaceID == projection.popup?.id
+            || visiblePaneCount == 1
             || projection.focusedSurfaceID == surfaceID
-        if !shouldShowKeyboard {
-            onSurfaceTap?(surfaceID, false)
-            return
-        }
-
         let mouseCaptured = isMouseCaptured(surfaceID)
-        if container.consumeMomentumCatchTap() == true {
+        if shouldShowKeyboard, container.consumeMomentumCatchTap() == true {
             return
         }
         for action in GhosttySurfaceTapGesture.actions(
             forLocalPoint: recognizer.location(in: surface.view),
-            mouseCaptured: mouseCaptured
+            mouseCaptured: mouseCaptured,
+            showsKeyboard: shouldShowKeyboard
         ) {
             switch action {
             case .activateInput:
                 onSurfaceTap?(surfaceID, true)
+            case .focusPane:
+                onSurfaceTap?(surfaceID, false)
             case .mousePosition(let position):
                 _ = submitMousePosition?(surfaceID, position, [])
             case .mouseButton(let event):
@@ -692,15 +1047,40 @@ private final class GhosttyCompositeViewportContainerView: UIView,
     }
 
     private func projectedLocalSelectionSurface() -> GhosttyManagedSurface? {
-        guard let recordedSurface = localSelectionSurface,
-              projection.panes.contains(where: {
-                  $0.id == recordedSurface.id && $0.visibleFrame != nil
-              }),
-              containersBySurfaceID[recordedSurface.id] != nil,
-              surfaceLookup.managedSurface(for: recordedSurface.id) === recordedSurface,
-              recordedSurface.view.isDescendant(of: self)
-        else { return nil }
+        guard let recordedSurface = localSelectionSurface, isShown(recordedSurface) else { return nil }
         return recordedSurface
+    }
+
+    /// The surface is still the one this viewport shows for its pane.
+    private func isShown(_ surface: GhosttyManagedSurface) -> Bool {
+        shownContainer(for: surface.id) != nil
+            && surfaceLookup.managedSurface(for: surface.id) === surface
+            && surface.view.isDescendant(of: self)
+    }
+
+    private func cancelArrowGesture() {
+        _ = trackpadDriver?.cancel(owner: self)
+        arrowSurface = nil
+    }
+
+    @objc
+    private func handleArrowRegrip(_ recognizer: UILongPressGestureRecognizer) {
+        guard let driver = trackpadDriver else { return }
+        let point = recognizer.location(in: nil)
+        switch recognizer.state {
+        case .began:
+            driver.regrip(owner: self, at: point)
+        case .changed:
+            driver.update(owner: self, at: point)
+        case .ended:
+            driver.end(owner: self)
+        case .cancelled, .failed:
+            cancelArrowGesture()
+        case .possible:
+            break
+        @unknown default:
+            cancelArrowGesture()
+        }
     }
 
     private func refreshLocalSelectionGeometry() {
@@ -708,15 +1088,13 @@ private final class GhosttyCompositeViewportContainerView: UIView,
             cancelLocalSelectionInteraction()
             return
         }
-        let control = surface.controlSurface
-        localSelectionControlSurface = control
+        localSelectionControlSurface = surface.controlSurface
         // Output during neutral/steering must not resurrect an older selection.
         guard longPressOriginalPoint == nil, selectionSnapshot.isActive else { return }
-        applySelectionOutcome(control.selectionSnapshot(), presentMenu: false)
+        applySelectionOutcome(surface.selectionSnapshot(), presentMenu: false)
     }
 
     private func reconcileLocalSelectionAfterLongPress() {
-        _ = trackpadDriver?.cancel(owner: self)
         longPressOriginalPoint = nil
         guard let surface = projectedLocalSelectionSurface() else {
             cancelLocalSelectionInteraction()
@@ -724,18 +1102,18 @@ private final class GhosttyCompositeViewportContainerView: UIView,
         }
         localSelectionControlSurface = surface.controlSurface
         applySelectionOutcome(
-            surface.controlSurface.selectionSnapshot(),
+            surface.selectionSnapshot(),
             presentMenu: false
         )
     }
 
     private func restoreLocalSelectionIfPresent() {
         guard localSelectionSurface == nil,
-              let surfaceID = projection.focusedSurfaceID,
-              containersBySurfaceID[surfaceID] != nil,
+              let surfaceID = projection.popup?.id ?? projection.focusedSurfaceID,
+              shownContainer(for: surfaceID) != nil,
               let surface = surfaceLookup.managedSurface(for: surfaceID),
               surface.view.isDescendant(of: self),
-              case .snapshot(let snapshot) = surface.controlSurface.selectionSnapshot(),
+              case .snapshot(let snapshot) = surface.selectionSnapshot(),
               snapshot.isActive
         else { return }
 
@@ -767,7 +1145,7 @@ private final class GhosttyCompositeViewportContainerView: UIView,
     }
 
     private func cancelLocalSelectionInteraction() {
-        _ = trackpadDriver?.cancel(owner: self)
+        invalidateSelectionMenu()
         localSelectionSurface?.onLocalSelectionGeometryChange = nil
         selectionEditMenuInteraction.dismissMenu()
         localSelectionSurface = nil
@@ -794,18 +1172,19 @@ private final class GhosttyCompositeViewportContainerView: UIView,
     @objc
     private func handleSelectionEndpointPan(_ recognizer: UIPanGestureRecognizer) {
         guard let handle = recognizer.view as? GhosttySelectionHandleView,
-              let (surface, control) = exactLocalSelectionSurface()
+              let (surface, _) = exactLocalSelectionSurface()
         else {
             cancelLocalSelectionInteraction()
             return
         }
         if recognizer.state == .began {
+            invalidateSelectionMenu()
             previewSelectionContext.selectionDidChange()
             selectionEditMenuInteraction.dismissMenu()
         }
         if recognizer.state == .changed {
             applySelectionOutcome(
-                control.setSelectionEndpoint(
+                surface.setSelectionEndpoint(
                     handle.endpoint,
                     at: recognizer.location(in: surface.view)
                 ),
@@ -824,8 +1203,11 @@ private final class GhosttyCompositeViewportContainerView: UIView,
             endSelectionHandle.isHidden = true
             return
         }
-        position(startSelectionHandle, surface: surface)
-        position(endSelectionHandle, surface: surface)
+        // Handles sit on the pane's cells, so they move with the pane, never animated.
+        UIView.performWithoutAnimation {
+            position(startSelectionHandle, surface: surface)
+            position(endSelectionHandle, surface: surface)
+        }
     }
 
     private func position(
@@ -872,20 +1254,39 @@ private final class GhosttyCompositeViewportContainerView: UIView,
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === arrowRegripRecognizer {
+            return trackpadDriver?.canRegrip(owner: self) == true
+        }
         guard gestureRecognizer === panRecognizer else { return true }
-        return GhosttySurfacePanGesture.surfaceContainerPanShouldBegin(
+        return projection.canNavigateWindows && GhosttySurfacePanGesture.surfaceContainerPanShouldBegin(
             topLevelCount: projection.windowCount,
             velocity: panRecognizer.velocity(in: self)
         )
     }
 
-    private var effectiveScale: CGFloat {
-        max(window?.screen.scale ?? UIScreen.main.scale, 1)
+    /// The container showing `surfaceID`'s terminal: while the backend shows a popup, only the popup's, which
+    /// covers the panes.
+    private func shownContainer(for surfaceID: UUID) -> GhosttyPaneScrollContainerView? {
+        if let popup = projection.popup {
+            guard popup.id == surfaceID, popupView.surface?.id == surfaceID else { return nil }
+            return popupView.terminal
+        }
+        guard projection.panes.contains(where: { $0.id == surfaceID && $0.visibleFrame != nil }) else { return nil }
+        return containersBySurfaceID[surfaceID]
     }
 
+    /// The surface a touch at `point` reaches: while the backend shows a popup, only the popup's, on its cells.
     private func visibleSurface(
         at point: CGPoint
     ) -> (UUID, GhosttyManagedSurface, GhosttyPaneScrollContainerView)? {
+        if let popup = projection.popup {
+            guard popupView.terminalContains(convert(point, to: popupView)),
+                  let container = shownContainer(for: popup.id),
+                  let surface = surfaceLookup.managedSurface(for: popup.id),
+                  surface.rendererIsAvailable
+            else { return nil }
+            return (popup.id, surface, container)
+        }
         for pane in projection.panes.reversed() where pane.visibleFrame != nil {
             guard let container = containersBySurfaceID[pane.id],
                   container.frame.contains(point),
@@ -910,38 +1311,75 @@ private final class GhosttyCompositeViewportContainerView: UIView,
               selectionMenuAnchorHandle != nil
         else { return nil }
 
-        guard let (_, control) = exactLocalSelectionSurface(),
-              let selectedText = control.readSelection(),
-              !selectedText.isEmpty
-        else { return nil }
-
+        // Link and Preview actions use a known embedded destination immediately. Plain-text targets
+        // require completed backend text; ordinary Copy always keeps the backend's selected-text semantics.
+        let linkSelection = preparedSelection.flatMap { isCurrent($0.context) ? $0 : nil }
+            ?? selectionMenuContext().flatMap { context -> (context: SelectionMenuContext, text: String)? in
+                guard context.explicitTarget != nil else { return nil }
+                return (context, context.visibleText)
+            }
         var actions: [UIMenuElement] = []
-        if onPreviewSelection != nil,
-           previewSelectionContext.candidate(for: selectedText) != nil {
-            actions.append(UIAction(
-                title: "Preview",
-                image: UIImage(systemName: "eye")
-            ) { [weak self] _ in
-                guard let self,
-                      let (surface, control) = self.exactLocalSelectionSurface(),
-                      let selectedText = control.readSelection(),
-                      let candidate = self.previewSelectionContext.candidate(
-                          for: selectedText
-                      )
-                else { return }
-                self.onPreviewSelection?(surface.id, candidate)
+        if onPreviewSelection != nil, let prepared = linkSelection,
+           let candidate = prepared.context.preview.candidate(for: prepared.text) {
+            let context = prepared.context
+            // Preview what this action names: the selection must still read the same when tapped.
+            actions.append(UIAction(title: "Preview", image: UIImage(systemName: "eye")) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isCurrent(context) else { return }
+                    let currentText = context.explicitTarget != nil
+                        ? context.visibleText : await self.menuSelectionText(for: context)
+                    guard let text = currentText, self.isCurrent(context),
+                          context.preview.candidate(for: text) == candidate
+                    else { return }
+                    self.onPreviewSelection?(context.surface.id, candidate)
+                }
+            })
+        } else if let prepared = linkSelection,
+                  let url = TerminalExternalLink.url(selection: prepared.text, explicitTarget: prepared.context.explicitTarget) {
+            let context = prepared.context
+            // Keep the destination advertised by this action, including its path, query and fragment.
+            actions.append(UIAction(title: "Open Link", image: UIImage(systemName: "safari")) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isCurrent(context) else { return }
+                    let currentText = context.explicitTarget != nil
+                        ? context.visibleText : await self.menuSelectionText(for: context)
+                    guard let text = currentText, self.isCurrent(context),
+                          TerminalExternalLink.url(selection: text, explicitTarget: context.explicitTarget) == url
+                    else { return }
+                    _ = await UIApplication.shared.open(url)
+                }
+            })
+        }
+        if let prepared = linkSelection, let target = prepared.context.explicitTarget {
+            let context = prepared.context
+            actions.append(UIAction(title: "Copy Link", image: UIImage(systemName: "link")) { [weak self] _ in
+                guard let self, self.isCurrent(context) else { return }
+                UIPasteboard.general.string = target
             })
         }
         actions.append(
             UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
-                guard let (_, control) = self?.exactLocalSelectionSurface(),
-                      let text = control.readSelection(),
-                      !text.isEmpty
+                guard let (surface, _) = self?.exactLocalSelectionSurface(),
+                      let source = self?.selectionSource
                 else { return }
-                UIPasteboard.general.string = text
+                // The backend reads the text where it keeps the pane's history, which can take a reply
+                // from its server.
+                Task { @MainActor in
+                    guard let text = await source.readText(surface.id, true), !text.isEmpty else { return }
+                    UIPasteboard.general.string = text
+                }
             }
         )
         return UIMenu(children: actions)
+    }
+
+    func editMenuInteraction(
+        _ interaction: UIEditMenuInteraction,
+        willDismissMenuFor configuration: UIEditMenuConfiguration,
+        animator: any UIEditMenuInteractionAnimating
+    ) {
+        // Menu dismissal must not cancel the separate validation of an Open tap.
+        selectionMenuPreparation?.cancel()
     }
 
     func editMenuInteraction(
@@ -961,6 +1399,8 @@ private final class GhosttySelectionHandleView: UIView {
     init(endpoint: ghostty_terminal_surface_selection_endpoint_e) {
         self.endpoint = endpoint
         super.init(frame: CGRect(x: 0, y: 0, width: 18, height: 18))
+        backgroundColor = RemuxAccent.uiFill
+        layer.borderColor = RemuxAccent.uiOnFill.cgColor
         layer.borderWidth = 1
         layer.cornerRadius = 9
     }
@@ -991,5 +1431,126 @@ private extension GhosttySurfacePanGesture.WindowNavigationDirection {
         case .previous: .previous
         case .next: .next
         }
+    }
+}
+
+/// Lines on a grid's canvas (`GhosttyPaneLine.draw`), in a view of their own that its host places at the canvas
+/// of `GhosttyCompositeViewportLayout`, which the grid alone sizes. The terminal area's size animates as the
+/// keyboard comes up or goes down, and Core Animation scales a layer's drawing to its bounds through such an
+/// animation, so lines drawn into the area's own layer would stretch over the panes, which are laid out without
+/// animation. The canvas keeps its place through the animation, and this view's geometry never animates.
+final class GhosttyPaneLinesUIView: UIView {
+    /// The colours of the inks the backend leaves to the app: the theme's separator and the app's accent.
+    struct Inks: Equatable {
+        var separator: UIColor
+        var focus: UIColor
+
+        func color(of ink: GhosttyPaneLine.Ink) -> UIColor {
+            switch ink {
+            case .separator:
+                separator
+            case .focus:
+                focus
+            case .color(let red, let green, let blue):
+                UIColor(red: CGFloat(red) / 255, green: CGFloat(green) / 255, blue: CGFloat(blue) / 255, alpha: 1)
+            }
+        }
+    }
+
+    private var lines: [GhosttyPaneLine] = []
+    private var layout: GhosttyCompositeViewportLayout?
+    private var inks = Inks(separator: .clear, focus: .clear)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func update(lines: [GhosttyPaneLine], layout: GhosttyCompositeViewportLayout?, inks: Inks) {
+        guard lines != self.lines || layout != self.layout || inks != self.inks else { return }
+        self.lines = lines
+        self.layout = layout
+        self.inks = inks
+        setNeedsDisplay()
+    }
+
+    override func action(for layer: CALayer, forKey event: String) -> (any CAAction)? {
+        switch event {
+        case "bounds", "position":
+            NSNull()
+        default:
+            super.action(for: layer, forKey: event)
+        }
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let layout, let context = UIGraphicsGetCurrentContext() else { return }
+        // The lines are laid out from the area's origin; the view sits at the canvas's.
+        context.translateBy(x: -layout.origin.x, y: -layout.origin.y)
+        GhosttyPaneLine.draw(lines, in: context, layout: layout, scale: paneDisplayScale) { ink in
+            inks.color(of: ink).cgColor
+        }
+    }
+}
+
+private extension UIView {
+    /// The scale the panes' cells and lines are laid out on, so the two meet on the same pixels: the window's
+    /// screen's, or the main screen's before the view is in a window.
+    var paneDisplayScale: CGFloat {
+        max(window?.screen.scale ?? UIScreen.main.scale, 1)
+    }
+}
+
+extension GhosttyPaneLine {
+    /// Draws `lines` on `layout`'s grid, inside its canvas, each on whole pixels of `scale` and at least one
+    /// pixel wide, so lines of one width are all equally crisp: in order, so a later line draws over an
+    /// earlier one, and a run of lines in one ink as one fill.
+    static func draw(
+        _ lines: [GhosttyPaneLine],
+        in context: CGContext,
+        layout: GhosttyCompositeViewportLayout,
+        scale: CGFloat,
+        color: (Ink) -> CGColor
+    ) {
+        let canvas = CGRect(origin: layout.origin, size: layout.canvasSize)
+        context.setAllowsAntialiasing(false)
+        context.setShouldAntialias(false)
+        var start = lines.startIndex
+        while start < lines.endIndex {
+            let ink = lines[start].ink
+            let end = lines[start...].firstIndex { $0.ink != ink } ?? lines.endIndex
+            let path = CGMutablePath()
+            for line in lines[start..<end] {
+                if let frame = line.pixelFrame(origin: layout.origin, cellSize: layout.cellSize, canvas: canvas, scale: scale) {
+                    path.addRect(frame)
+                }
+            }
+            context.setFillColor(color(ink))
+            context.addPath(path)
+            context.fillPath()
+            start = end
+        }
+    }
+
+    /// The line's frame on whole pixels, inside `canvas`, or nil when none of it is.
+    func pixelFrame(origin: CGPoint, cellSize: CGSize, canvas: CGRect, scale: CGFloat) -> CGRect? {
+        let clipped = frame(origin: origin, cellSize: cellSize).intersection(canvas)
+        guard !clipped.isNull, !clipped.isEmpty else { return nil }
+        let pixelAligned = CGRect(
+            x: (clipped.minX * scale).rounded() / scale,
+            y: (clipped.minY * scale).rounded() / scale,
+            width: max((clipped.width * scale).rounded() / scale, 1 / scale),
+            height: max((clipped.height * scale).rounded() / scale, 1 / scale)
+        ).intersection(canvas)
+        guard !pixelAligned.isNull, !pixelAligned.isEmpty else { return nil }
+        return pixelAligned
     }
 }

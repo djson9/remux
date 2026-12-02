@@ -8,12 +8,9 @@ enum TerminalSelectionSheetPalette {
     static let controlPressedFill = Color.primary.opacity(0.08)
     static let controlGroupGlassTint = Color.primary.opacity(0.035)
     static let primary = Color.primary.opacity(0.92)
-    static let secondary = Color.secondary.opacity(0.78)
+    static let secondary = Color.secondary
     static let tertiary = Color.secondary.opacity(0.56)
-
-    static func selectedStroke(_ chromeStyle: GhosttyTerminalChromeStyle) -> Color {
-        chromeStyle.selectedStroke
-    }
+    static let selectedStroke = RemuxAccent.selectedStroke
 }
 
 /// Selector-sheet layout below the system navigation bar. The sheet's height
@@ -27,6 +24,8 @@ enum TerminalSelectionSheetLayout {
     /// inset, so fitted selectors supply the same boundary explicitly.
     static let navigationToContextSpacing: CGFloat = 8
     static let contextHeight: CGFloat = 16
+    /// The window sheet's group picker, in place of the context line.
+    static let groupPickerHeight: CGFloat = 34
     static let contextToContentSpacing: CGFloat = 12
     static let contentToActionsSpacing: CGFloat = 16
     static let actionBarHeight: CGFloat = 44
@@ -40,31 +39,35 @@ enum TerminalSelectionSheetLayout {
     }
 
     static func fixedChromeHeight(
-        navigationBarHeight: CGFloat
+        navigationBarHeight: CGFloat,
+        headerHeight: CGFloat = contextHeight
     ) -> CGFloat {
         max(0, navigationBarHeight)
-            + navigationToContextSpacing + contextHeight + contextToContentSpacing
+            + navigationToContextSpacing + headerHeight + contextToContentSpacing
             + contentToActionsSpacing + actionBarHeight + actionsBottomPadding
     }
 
     static func maximumContentHeight(
         availableHeight: CGFloat,
-        navigationBarHeight: CGFloat
+        navigationBarHeight: CGFloat,
+        headerHeight: CGFloat = contextHeight
     ) -> CGFloat {
         guard availableHeight.isFinite else { return 0 }
         return max(
             0,
             availableHeight - fixedChromeHeight(
-                navigationBarHeight: navigationBarHeight
+                navigationBarHeight: navigationBarHeight,
+                headerHeight: headerHeight
             )
         )
     }
 
     static func sheetHeight(
         contentHeight: CGFloat,
-        navigationBarHeight: CGFloat
+        navigationBarHeight: CGFloat,
+        headerHeight: CGFloat = contextHeight
     ) -> CGFloat {
-        fixedChromeHeight(navigationBarHeight: navigationBarHeight)
+        fixedChromeHeight(navigationBarHeight: navigationBarHeight, headerHeight: headerHeight)
             + max(0, contentHeight)
     }
 
@@ -91,18 +94,19 @@ struct TerminalSelectionSheetContextLabel: View {
     }
 }
 
-/// Shared selector anatomy below a native navigation bar.
-struct TerminalSelectionSheetContent<Content: View, Actions: View>: View {
-    let context: String
+/// Shared selector anatomy below a native navigation bar: a header, the context line unless a sheet
+/// has its own, then the content and the actions.
+struct TerminalSelectionSheetContent<Header: View, Content: View, Actions: View>: View {
+    let header: Header
     let content: Content
     let actions: Actions
 
     init(
-        context: String,
+        @ViewBuilder header: () -> Header,
         @ViewBuilder content: () -> Content,
         @ViewBuilder actions: () -> Actions
     ) {
-        self.context = context
+        self.header = header()
         self.content = content()
         self.actions = actions()
     }
@@ -110,16 +114,17 @@ struct TerminalSelectionSheetContent<Content: View, Actions: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: TerminalSelectionSheetLayout.contextToContentSpacing) {
-                TerminalSelectionSheetContextLabel(text: context)
+                header
                     .padding(
                         .horizontal,
                         TerminalSelectionSheetLayout.horizontalContentPadding
                     )
 
+                // Content that scrolls takes the height its sheet has; other content has its own.
                 content
-                    .frame(maxWidth: .infinity, alignment: .top)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
-            .frame(maxWidth: .infinity, alignment: .top)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
             actions
                 .padding(
@@ -132,6 +137,16 @@ struct TerminalSelectionSheetContent<Content: View, Actions: View>: View {
                 .padding(.bottom, TerminalSelectionSheetLayout.actionsBottomPadding)
         }
         .padding(.top, TerminalSelectionSheetLayout.navigationToContextSpacing)
+    }
+}
+
+extension TerminalSelectionSheetContent where Header == TerminalSelectionSheetContextLabel {
+    init(
+        context: String,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder actions: () -> Actions
+    ) {
+        self.init(header: { TerminalSelectionSheetContextLabel(text: context) }, content: content, actions: actions)
     }
 }
 
@@ -167,7 +182,55 @@ struct TerminalSelectionSheetActionButton: View {
     }
 }
 
+/// Fades a scroll view's content out at an edge it continues past, so a cut row reads as more to
+/// scroll to rather than as an edge.
+private struct TerminalSelectionSheetScrollFades: ViewModifier {
+    private struct Edges: Equatable {
+        var top = false
+        var bottom = false
+    }
+
+    private static let length: CGFloat = 20
+
+    @State private var continues = Edges()
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollGeometryChange(for: Edges.self) { geometry in
+                Edges(
+                    top: geometry.contentOffset.y + geometry.contentInsets.top > 1,
+                    bottom: geometry.contentOffset.y + geometry.containerSize.height
+                        - geometry.contentInsets.bottom < geometry.contentSize.height - 1
+                )
+            } action: { _, edges in
+                continues = edges
+            }
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [continues.top ? .clear : .black, .black],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: Self.length)
+                    Color.black
+                    LinearGradient(
+                        colors: [.black, continues.bottom ? .clear : .black],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: Self.length)
+                }
+            }
+            .animation(.easeOut(duration: 0.15), value: continues)
+    }
+}
+
 extension View {
+    func terminalSelectionSheetScrollFades() -> some View {
+        modifier(TerminalSelectionSheetScrollFades())
+    }
+
     @ViewBuilder
     func terminalSelectionSheetControlGroupSurface() -> some View {
         let shape = Capsule()
@@ -198,22 +261,5 @@ extension View {
                     )
                 }
         }
-    }
-
-    func terminalSelectionTileChrome(
-        isSelected: Bool,
-        chromeStyle: GhosttyTerminalChromeStyle
-    ) -> some View {
-        background(TerminalSelectionSheetPalette.row)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        isSelected
-                            ? TerminalSelectionSheetPalette.selectedStroke(chromeStyle)
-                            : TerminalSelectionSheetPalette.stroke,
-                        lineWidth: isSelected ? 1.25 : 1
-                    )
-            }
     }
 }

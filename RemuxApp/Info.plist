@@ -22,7 +22,7 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>com.davidjson.remux.voice</string>
+			<string>com.davidjson.remux.pane</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>remuxdev</string>
@@ -33,10 +33,12 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSCameraUsageDescription</key>
+	<string>Remux uses the camera so you can attach a photo you take.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Remux Dev uses the microphone so you can dictate messages.</string>
+	<string>Remux uses the microphone so you can dictate messages.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Remux Dev uses on-device speech recognition to turn your dictation into text.</string>
+	<string>Remux uses on-device speech recognition to turn your dictation into text.</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UILaunchScreen</key>

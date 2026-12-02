@@ -1,8 +1,43 @@
 import CoreGraphics
+import UIKit
 import XCTest
 @testable import Remux
 
 final class GhosttyPhoneChromeLayoutTests: XCTestCase {
+    /// Every key a slot can hold, combinations and characters included, is no wider than ⇧tab, the widest default,
+    /// so each fits a compact key without shrinking.
+    func testEveryToolbarKeyLabelIsNoWiderThanShiftTab() {
+        let fontSize = GhosttyKeyboardChromeSizing.keyLabelFontSize
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .bold)
+        func nameWidth(_ name: String) -> CGFloat {
+            (name as NSString).size(withAttributes: [.font: font]).width
+        }
+        func symbolWidth(_ symbol: String, pointSize: CGFloat, weight: UIImage.SymbolWeight) -> CGFloat {
+            UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: pointSize, weight: weight))?
+                .size.width ?? .infinity
+        }
+        func width(_ label: TerminalToolbarKeyLabel) -> CGFloat {
+            switch label {
+            case .name(let name):
+                nameWidth(name)
+            case .symbol(let symbol):
+                symbolWidth(symbol, pointSize: GhosttyKeyboardChromeSizing.toolbarSymbolPointSize, weight: .semibold)
+            case .modifierThenName(let modifier, let name):
+                symbolWidth(modifier, pointSize: fontSize * GhosttyKeyboardChromeSizing.comboModifierScale, weight: .bold)
+                    + nameWidth(name)
+            case .modifierThenSymbol(let modifier, let symbol):
+                symbolWidth(modifier, pointSize: fontSize * GhosttyKeyboardChromeSizing.comboModifierScale, weight: .bold)
+                    + GhosttyKeyboardChromeSizing.comboSymbolSpacing
+                    + symbolWidth(symbol, pointSize: GhosttyKeyboardChromeSizing.comboSymbolPointSize, weight: .bold)
+            }
+        }
+        let shiftTab = width(TerminalToolbarKey.shiftTab.toolbarLabel)
+        XCTAssertLessThanOrEqual(shiftTab, GhosttyKeyboardChromeSizing.compactDockButtonWidth)
+        for key in TerminalToolbarKey.allCases {
+            XCTAssertLessThanOrEqual(width(key.toolbarLabel), shiftTab + 0.01, key.name)
+        }
+    }
+
     func testNarrowPortraitUsesCompactChrome() {
         let layout = GhosttyPhoneChromeLayout(
             screenSize: CGSize(width: 390, height: 844)

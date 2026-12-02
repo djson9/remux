@@ -114,7 +114,7 @@ final class GhosttyKitRuntimeTests: XCTestCase {
         _ = fixture.freeSurface()
 
         let image = try await Task.detached {
-            try frame.image(maxWidth: 160, maxHeight: 120)
+            try frame.image()
         }.value
         XCTAssertEqual(frame.bytes, originalBytes)
         XCTAssertGreaterThan(image.width, 0)
@@ -165,51 +165,6 @@ final class GhosttyKitRuntimeTests: XCTestCase {
         XCTAssertEqual(frame.height, 30)
         XCTAssertEqual(frame.bytesPerRow, 160)
         XCTAssertEqual(frame.bytes.count, 4_800)
-    }
-
-    func testPreviewSourceRectCentersOnCursorAndClampsToFrameEdges() throws {
-        XCTAssertEqual(
-            GhosttyIOSurfaceFrame.sourceRect(
-                width: 1_000,
-                height: 800,
-                centeredOn: CGRect(x: 495, y: 395, width: 10, height: 10),
-                maxWidth: 400,
-                maxHeight: 300
-            ),
-            CGRect(x: 300, y: 250, width: 400, height: 300)
-        )
-        XCTAssertEqual(
-            GhosttyIOSurfaceFrame.sourceRect(
-                width: 1_000,
-                height: 800,
-                centeredOn: CGRect(x: 0, y: 0, width: 10, height: 10),
-                maxWidth: 400,
-                maxHeight: 300
-            ),
-            CGRect(x: 0, y: 0, width: 400, height: 300)
-        )
-        XCTAssertEqual(
-            GhosttyIOSurfaceFrame.sourceRect(
-                width: 1_000,
-                height: 800,
-                centeredOn: CGRect(x: 990, y: 790, width: 10, height: 10),
-                maxWidth: 400,
-                maxHeight: 300
-            ),
-            CGRect(x: 600, y: 500, width: 400, height: 300)
-        )
-    }
-
-    func testPreviewSourceRectRejectsCursorOutsideFrame() {
-        XCTAssertNil(
-            GhosttyIOSurfaceFrame.sourceRect(
-                width: 100,
-                height: 80,
-                centeredOn: CGRect(x: 120, y: 10, width: 8, height: 16),
-                maxWidth: 40,
-                maxHeight: 30
-            )
-        )
     }
 
     func testLiveConfigUpdatePreservesSurfaceAndTerminalOSCBackgroundOverride() async throws {
@@ -334,6 +289,49 @@ final class GhosttyKitRuntimeTests: XCTestCase {
 
 }
 
+extension GhosttyKitRuntimeTests {
+    /// Each touch scroll starts from a whole row of its own travel: a drag back after one that stopped short of a row
+    /// sends its row, rather than spending it on the earlier drag's leftover. A coast continues its drag, so travel
+    /// across the two still adds up.
+    func testATouchScrollStartsFromAWholeRowOfItsOwnTravel() throws {
+        let fixture = try NativeTerminalSurfaceFixture()
+        defer { fixture.close() }
+        _ = try fixture.createSurface(capturingWrites: true)
+        // A program that reads the mouse, with SGR reports.
+        try fixture.feed("\u{1B}[?1000h\u{1B}[?1006h")
+        let control = GhosttyKitControlSurface(
+            surface: try XCTUnwrap(fixture.surfaceHandle),
+            scaleFactor: fixture.scaleFactor,
+            onFailure: { _ in }
+        )
+        XCTAssertTrue(control.sendMousePosition(CGPoint(x: 20, y: 20)))
+        let row = Double(try fixture.surfaceSize().cell_height_px)
+        func scroll(_ rows: Double, _ momentum: GhosttySurfaceMouseScrollMods.Momentum) {
+            _ = control.sendMouseScroll(GhosttySurfaceMouseScrollEvent(
+                deltaX: 0,
+                deltaY: rows * row,
+                mods: .init(precision: true, momentum: momentum)
+            ))
+        }
+        // SGR wheel reports: button 64 scrolls up, 65 down.
+        func reports(_ button: Int) -> Int { fixture.writes.filter { $0.hasPrefix("\u{1B}[<\(button);") }.count }
+
+        scroll(0.8, .began)
+        scroll(0, .ended)
+        XCTAssertTrue(fixture.writes.isEmpty, "a drag short of a row sent a report")
+
+        scroll(-1, .began)
+        XCTAssertEqual(reports(65), 1, "a drag of one row back sent \(fixture.writes)")
+
+        scroll(0, .ended)
+        let before = fixture.writes.count
+        scroll(0.6, .began)
+        scroll(0.6, .changed)
+        XCTAssertEqual(fixture.writes.count - before, 1, "a drag and its coast of more than a row together didn't send one report")
+        XCTAssertEqual(reports(64), 1)
+    }
+}
+
 @MainActor
 private final class NativeTerminalSurfaceFixture {
     enum FixtureError: Error {
@@ -355,6 +353,21 @@ private final class NativeTerminalSurfaceFixture {
     private let terminal: ghostty_terminal_t
     private let surfaceFontSizeOverride: Float32
     private var surface: ghostty_terminal_surface_t?
+    /// What the surface wrote back, as a remote pane's input, when made with `capturingWrites`.
+    private(set) var writes: [String] = []
+
+    // write_cb fires from terminal-surface input operations, on the main thread here.
+    private nonisolated static let writeCallback: ghostty_terminal_surface_write_cb = { userdata, pointer, count in
+        guard let userdata else { return false }
+        guard count > 0, let pointer else { return true }
+        let text = String(decoding: UnsafeRawBufferPointer(start: pointer, count: count), as: UTF8.self)
+        let address = UInt(bitPattern: userdata)
+        return MainActor.assumeIsolated {
+            guard let userdata = UnsafeMutableRawPointer(bitPattern: address) else { return false }
+            Unmanaged<NativeTerminalSurfaceFixture>.fromOpaque(userdata).takeUnretainedValue().writes.append(text)
+            return true
+        }
+    }
 
     var surfaceHandle: ghostty_terminal_surface_t? { surface }
 
@@ -398,10 +411,14 @@ private final class NativeTerminalSurfaceFixture {
         window.isHidden = false
     }
 
-    func createSurface() throws -> CALayer {
+    func createSurface(capturingWrites: Bool = false) throws -> CALayer {
         precondition(surface == nil)
         let scale = max(window.screen.scale, 1)
         var config = runtime.makeTmuxBaseSurfaceConfig()
+        if capturingWrites {
+            config.userdata = Unmanaged.passUnretained(self).toOpaque()
+            config.write_cb = Self.writeCallback
+        }
         config.font_size = surfaceFontSizeOverride
         config.platform_tag = GHOSTTY_PLATFORM_IOS
         config.platform = ghostty_platform_u(ios: ghostty_platform_ios_s(
@@ -432,6 +449,8 @@ private final class NativeTerminalSurfaceFixture {
         }
         return layer
     }
+
+    var scaleFactor: Double { Double(max(window.screen.scale, 1)) }
 
     func setVisible() throws {
         guard let surface else { throw FixtureError.missingRendererLayer }

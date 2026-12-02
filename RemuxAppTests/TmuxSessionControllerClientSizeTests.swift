@@ -5,6 +5,18 @@ import XCTest
 
 @MainActor
 final class TmuxSessionControllerClientSizeTests: XCTestCase {
+    func testShutdownCompletesOutstandingPaneLinkResolution() async throws {
+        let harness = try await readyController(listWindowsBody: Self.twoSinglePaneWindows, expectedPaneCount: 2)
+        let rejected = expectation(description: "disconnected target")
+        harness.controller.requestResolvePaneTarget("work:2.1") { target in
+            XCTAssertNil(target)
+            rejected.fulfill()
+        }
+        await drain(harness.controller)
+        await shutDown(harness.controller)
+        await fulfillment(of: [rejected], timeout: 1)
+    }
+
     func testPaneTargetQueryQuotesNativeSyntaxAndRejectsControlCharacters() {
         XCTAssertEqual(TmuxSessionController.paneTargetQuery("=Jay's Work:@17.%42"),
             "list-panes -t '=Jay'\\''s Work:@17.%42' -F '#{session_name}\t#{window_id}\t#{pane_id}\t#{pane_index}\t#{pane_active}'")
@@ -40,189 +52,12 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         await fulfillment(of: [rejected], timeout: 1)
     }
 
-    func testWindowRenameCommandKeepsNamesLiteralAndRejectsInvalidInput() {
-        XCTAssertEqual(TmuxSessionController.windowRenameCommand(windowID: 7,
-            name: "  -Jay's #{window_id} #(no-job) ; $HOME \\ 🚀  "),
-            "rename-window -t @7 -- '-Jay'\\''s ##{window_id} ##(no-job) ; $HOME \\ 🚀'")
-        for name in ["", " \n ", "one\ntwo", "one\rtwo", "one\0two"] {
-            XCTAssertNil(TmuxSessionController.windowRenameCommand(windowID: 7, name: name))
-        }
-        XCTAssertNotNil(TmuxSessionController.windowRenameCommand(windowID: 7, name: "👩‍💻 Work"))
-    }
-
-    func testWindowRenameUsesIdentityAndAppliesServerConfirmation() async throws {
-        let recorder = ControllerTopologyRecorder()
-        let harness = try await readyController(listWindowsBody: Self.twoSinglePaneWindows, expectedPaneCount: 2,
-            callbacks: .init(onTopology: { recorder.append($0) }))
-        var number = harness.nextCommandNumber
-        harness.controller.requestRenameWindow(windowID: 1, name: "Project Alpha")
-        await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings().joined(), "rename-window -t @1 -- 'Project Alpha'\n")
-        harness.controller.pump(Data((responseBlock(commandNumber: &number)
-            + "%window-renamed @1 Project Alpha\n").utf8))
-        await drain(harness.controller)
-        let topology = try XCTUnwrap(recorder.latest)
-        XCTAssertEqual(topology.windows.first(where: { $0.id == 1 })?.name, "Project Alpha")
-        XCTAssertEqual(topology.windows.map(\.id), [0, 1])
-        XCTAssertEqual(topology.activeWindowID, 0)
-        XCTAssertEqual(Set(topology.panes.map(\.id)), [0, 1])
-    }
-
-    func testWindowRenameRejectsATargetThatDisappeared() async throws {
-        let rejected = expectation(description: "stale rename target")
-        let harness = try await readyController(listWindowsBody: Self.twoSinglePaneWindows, expectedPaneCount: 2,
-            callbacks: .init(onRequestFailed: { request in
-                XCTAssertEqual(request, .renameWindow)
-                rejected.fulfill()
-            }))
-        harness.controller.requestRenameWindow(windowID: 999, name: "Project Alpha")
-        await fulfillment(of: [rejected], timeout: 1)
-        XCTAssertTrue(harness.recorder.takeStrings().isEmpty)
-    }
-
-    func testWindowRenameReportsServerRejection() async throws {
-        let rejected = expectation(description: "rename rejected")
-        let harness = try await readyController(listWindowsBody: Self.twoSinglePaneWindows, expectedPaneCount: 2,
-            callbacks: .init(onRequestFailed: { request in
-                XCTAssertEqual(request, .renameWindow)
-                rejected.fulfill()
-            }))
-        var number = harness.nextCommandNumber
-        harness.controller.requestRenameWindow(windowID: 1, name: "Project Alpha")
-        await drain(harness.controller)
-        _ = harness.recorder.takeStrings()
-        harness.controller.pump(Data(errorBlock(commandNumber: &number, body: "can't find window").utf8))
-        await fulfillment(of: [rejected], timeout: 1)
-    }
-
-    func testWindowOrderRefreshLoadsExistingServerOrder() async throws {
-        let topologyRecorder = ControllerTopologyRecorder()
-        let harness = try await readyController(listWindowsBody: Self.twoZoomedWindows, expectedPaneCount: 4,
-            callbacks: .init(onTopology: { topologyRecorder.append($0) }))
-        topologyRecorder.clear()
-        var number = harness.nextCommandNumber
-        harness.controller.requestRefreshWindowOrder()
-        await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings().joined(), "list-windows -F '#{window_id}'\n")
-        harness.controller.pump(Data(responseBlock(commandNumber: &number, body: "@1\n@0\n").utf8))
-        await drain(harness.controller)
-        let topology = try XCTUnwrap(topologyRecorder.latest)
-        XCTAssertEqual(topology.windows.map(\.id), [1, 0])
-        XCTAssertEqual(topology.activeWindowID, 0)
-        XCTAssertEqual(topology.panes.count, 4)
-        XCTAssertTrue(topology.panes.allSatisfy { $0.phase == .live })
-    }
-
-    func testWindowReorderRefreshesAuthoritativeOrderWithoutReplacingPanes() async throws {
-        let records = (0...2).map { id in
-            Self.windowRecord(id: id, active: id == 0, paneID: id,
-                layout: String(format: "%04x,83x44,0,0,%d", 0xb7dd + id, id),
-                visibleLayout: String(format: "%04x,83x44,0,0,%d", 0xb7dd + id, id),
-                name: "window-\(id)")
-        }
-        let topologyRecorder = ControllerTopologyRecorder()
-        let harness = try await readyController(listWindowsBody: records.joined(), expectedPaneCount: 3,
-            callbacks: .init(onTopology: { topologyRecorder.append($0) }))
-        topologyRecorder.clear()
-        var number = harness.nextCommandNumber
-        harness.controller.requestMoveWindow(windowID: 0, targetWindowID: 2)
-        await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings().joined(),
-            "swap-window -d -s @0 -t @1 ; swap-window -d -s @0 -t @2 ; select-window -t @0\nlist-windows -F '#{window_id}'\n")
-        let completed = (0..<3).map { _ in responseBlock(commandNumber: &number) }.joined()
-        harness.controller.pump(Data(completed.utf8))
-        harness.controller.pump(Data(responseBlock(commandNumber: &number,
-            body: "@1\n@2\n@0\n").utf8))
-        await drain(harness.controller)
-        let topology = try XCTUnwrap(topologyRecorder.latest)
-        XCTAssertEqual(topology.windows.map(\.id), [1, 2, 0])
-        XCTAssertEqual(topology.activeWindowID, 0)
-        XCTAssertEqual(Set(topology.panes.map(\.id)), [0, 1, 2])
-        XCTAssertTrue(topology.panes.allSatisfy { $0.phase == .live })
-    }
-
-    func testWindowReorderInsertsLaterAndRetainsActiveWindowIdentity() async throws {
-        let harness = try await readyController(listWindowsBody: Self.twoZoomedWindows, expectedPaneCount: 4)
-        harness.controller.requestMoveWindow(windowID: 0, targetWindowID: 1)
-        await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings().joined(),
-                       "swap-window -d -s @0 -t @1 ; select-window -t @0\nlist-windows -F '#{window_id}'\n")
-    }
-
-    func testWindowReorderInsertsEarlierAndRetainsActiveWindowIdentity() async throws {
-        let harness = try await readyController(listWindowsBody: Self.twoZoomedWindows, expectedPaneCount: 4)
-        harness.controller.requestMoveWindow(windowID: 1, targetWindowID: 0)
-        await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings().joined(),
-                       "swap-window -d -s @1 -t @0 ; select-window -t @0\nlist-windows -F '#{window_id}'\n")
-    }
-
-    func testWindowReorderOntoItselfDoesNothing() async throws {
-        let harness = try await readyController(listWindowsBody: Self.twoZoomedWindows, expectedPaneCount: 4)
-        harness.controller.requestMoveWindow(windowID: 0, targetWindowID: 0)
-        await drain(harness.controller)
-        XCTAssertTrue(harness.recorder.takeStrings().isEmpty)
-    }
-
-    func testWindowReorderRejectsAWindowThatDisappeared() async throws {
-        let rejected = expectation(description: "stale window rejected")
-        let harness = try await readyController(listWindowsBody: Self.twoZoomedWindows, expectedPaneCount: 4,
-            callbacks: .init(onRequestFailed: { request in
-                XCTAssertEqual(request, .reorderWindow)
-                rejected.fulfill()
-            }))
-        harness.controller.requestMoveWindow(windowID: 0, targetWindowID: 999)
-        await fulfillment(of: [rejected], timeout: 1)
-        XCTAssertTrue(harness.recorder.takeStrings().isEmpty)
-    }
-
-    func testWindowKeyboardQueryReadsEachWindowOverride() async throws {
-        let harness = try await readyController(listWindowsBody: Self.twoZoomedWindows, expectedPaneCount: 4)
-        var number = harness.nextCommandNumber
-        let received = expectation(description: "window keyboard settings")
-        harness.controller.requestWindowTapKeyboardSettings { settings in
-            XCTAssertEqual(settings, [TmuxWindowID(0): .hide, TmuxWindowID(1): .show])
-            received.fulfill()
-        }
-        await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings(), ["\(TmuxWindowTapKeyboard.query)\n"])
-        harness.controller.pump(Data(responseBlock(commandNumber: &number, body: "@0 hide\n@1 show\n").utf8))
-        await fulfillment(of: [received], timeout: 1)
-    }
-
-    func testWindowKeyboardWriteTargetsOnlyOneWindowAndReportsRejection() async throws {
-        let harness = try await readyController(listWindowsBody: Self.twoZoomedWindows, expectedPaneCount: 4)
-        var number = harness.nextCommandNumber
-        let rejected = expectation(description: "keyboard setting rejected")
-        harness.controller.requestSetWindowTapKeyboard(windowID: 1, behavior: .hide) { succeeded in
-            XCTAssertFalse(succeeded)
-            rejected.fulfill()
-        }
-        await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings(), ["set-option -w -t @1 @remux-dev-tap-keyboard hide\n"])
-        harness.controller.pump(Data(errorBlock(commandNumber: &number, body: "can't find window").utf8))
-        await fulfillment(of: [rejected], timeout: 1)
-    }
-
-    func testWindowKeyboardQueryCompletesOnTransportLoss() async throws {
-        let harness = try await readyController(listWindowsBody: Self.twoZoomedWindows, expectedPaneCount: 4)
-        let failed = expectation(description: "keyboard query ends on disconnect")
-        harness.controller.requestWindowTapKeyboardSettings { settings in
-            XCTAssertNil(settings)
-            failed.fulfill()
-        }
-        await drain(harness.controller)
-        harness.controller.transportClosed()
-        await fulfillment(of: [failed], timeout: 1)
-    }
-
     func testCrossWindowSelectionCommandPolicy() {
         XCTAssertEqual(
             TmuxSessionController.crossWindowSelectionCommands(
                 windowID: 2,
                 activePaneID: 20,
-                preferredPaneID: 20,
-                zoomed: false
+                preferredPaneID: 20
             ),
             ["select-window -t @2"]
         )
@@ -230,8 +65,7 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
             TmuxSessionController.crossWindowSelectionCommands(
                 windowID: 2,
                 activePaneID: 20,
-                preferredPaneID: 21,
-                zoomed: true
+                preferredPaneID: 21
             ),
             ["select-window -t @2", "select-pane -Z -t %21"]
         )
@@ -239,28 +73,9 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
             TmuxSessionController.crossWindowSelectionCommands(
                 windowID: 2,
                 activePaneID: 20,
-                preferredPaneID: 20,
-                zoomed: true
+                preferredPaneID: nil
             ),
             ["select-window -t @2"]
-        )
-        XCTAssertEqual(
-            TmuxSessionController.crossWindowSelectionCommands(
-                windowID: 2,
-                activePaneID: 20,
-                preferredPaneID: nil,
-                zoomed: false
-            ),
-            ["select-window -t @2"]
-        )
-        XCTAssertEqual(
-            TmuxSessionController.crossWindowSelectionCommands(
-                windowID: 2,
-                activePaneID: 20,
-                preferredPaneID: 21,
-                zoomed: false
-            ),
-            ["select-window -t @2", "select-pane -t %21"]
         )
     }
 
@@ -636,11 +451,11 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         await drain(harness.controller)
         assertCommandWrite(
             harness.recorder.takeStrings(),
-            command: "resize-pane -Z -t %1"
+            command: "resize-pane -t %1 ; resize-pane -Z -t %1"
         )
     }
 
-    func testExplicitUnzoomTogglesAnAuthoritativelyZoomedWindow() async throws {
+    func testExplicitUnzoomUnzoomsAnAuthoritativelyZoomedWindow() async throws {
         let harness = try await readyController(
             listWindowsBody: Self.twoPaneSameColumnZoomedWindow,
             expectedPaneCount: 2
@@ -651,7 +466,7 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
 
         assertCommandWrite(
             harness.recorder.takeStrings(),
-            command: "resize-pane -Z -t %0"
+            command: "resize-pane -t @0"
         )
     }
 
@@ -673,21 +488,21 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         )
     }
 
-    func testLifecycleCleanupBatchesEveryOwnedZoomedWindow() async throws {
+    func testLifecycleCleanupUnzoomsEveryOwnedZoomedWindowInItsOwnLine() async throws {
+        let owner = Self.zoomOwner
         let harness = try await readyController(
             listWindowsBody: Self.twoZoomedWindows,
-            expectedPaneCount: 4
+            expectedPaneCount: 4,
+            zoomOwner: owner,
+            zoomMarks: "@0 1 \(owner.id)\n@1 1 \(owner.id)\n"
         )
 
-        harness.controller.requestSetWindowsZoomed(
-            windowIDs: [0, 1],
-            zoomed: false
-        )
+        harness.controller.requestReleaseZoom()
         await drain(harness.controller)
 
         XCTAssertEqual(
             harness.recorder.takeStrings(),
-            ["resize-pane -Z -t @0 ; resize-pane -Z -t @1\n"]
+            [Self.ensureUnzoomed(0, owner) + "\n" + Self.ensureUnzoomed(1, owner) + "\n"]
         )
     }
 
@@ -697,15 +512,12 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
             expectedPaneCount: 4
         )
 
-        harness.controller.requestSetWindowsZoomed(
-            windowIDs: [0, 1],
-            zoomed: true
-        )
+        harness.controller.setZoomMultipaneWindowsByDefault(true)
         await drain(harness.controller)
 
         XCTAssertEqual(
             harness.recorder.takeStrings(),
-            ["resize-pane -Z -t %0 ; resize-pane -Z -t %2\n"]
+            ["resize-pane -t @0 ; resize-pane -Z -t @0\nresize-pane -t @1 ; resize-pane -Z -t @1\n"]
         )
     }
 
@@ -717,15 +529,12 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
             zoomOwner: owner
         )
 
-        harness.controller.requestSetWindowsZoomed(windowIDs: [0, 1], zoomed: true)
+        harness.controller.setZoomMultipaneWindowsByDefault(true)
         await drain(harness.controller)
 
         XCTAssertEqual(
             harness.recorder.takeStrings(),
-            [
-                "resize-pane -Z -t %0 ; \(owner.markIfZoomedCommand(windowID: 0)) ; "
-                    + "resize-pane -Z -t %2 ; \(owner.markIfZoomedCommand(windowID: 1))\n",
-            ]
+            [Self.ensureZoomed(0, owner) + "\n" + Self.ensureZoomed(1, owner) + "\n"]
         )
     }
 
@@ -734,84 +543,14 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         let harness = try await readyController(
             listWindowsBody: Self.twoZoomedWindows,
             expectedPaneCount: 4,
-            zoomOwner: owner
+            zoomOwner: owner,
+            zoomMarks: "@0 1 \(owner.id)\n@1 1 another-phone\n"
         )
 
-        harness.controller.requestReleaseZoom(windowIDs: [0, 1])
+        harness.controller.requestReleaseZoom()
         await drain(harness.controller)
 
-        XCTAssertEqual(
-            harness.recorder.takeStrings(),
-            [
-                "resize-pane -Z -t @0 ; \(owner.clearMarkCommand(windowID: 0)) ; "
-                    + "resize-pane -Z -t @1 ; \(owner.clearMarkCommand(windowID: 1))\n",
-            ]
-        )
-    }
-
-    func testReleaseOfAnUnzoomedWindowOnlyClearsTheMark() async throws {
-        let owner = Self.zoomOwner
-        let harness = try await readyController(
-            listWindowsBody: Self.twoPaneUnzoomedWindow,
-            expectedPaneCount: 2,
-            zoomOwner: owner
-        )
-
-        harness.controller.requestReleaseZoom(windowIDs: [1])
-        await drain(harness.controller)
-
-        XCTAssertEqual(
-            harness.recorder.takeStrings(),
-            ["\(owner.clearMarkCommand(windowID: 1))\n"]
-        )
-    }
-
-    func testZoomMarksQueryReportsWhichZoomsAreThisOwners() async throws {
-        let owner = Self.zoomOwner
-        let harness = try await readyController(
-            listWindowsBody: Self.twoZoomedWindows,
-            expectedPaneCount: 4,
-            zoomOwner: owner
-        )
-        var nextCommandNumber = harness.nextCommandNumber
-        let received = expectation(description: "zoom marks")
-        let marks = MarksBox()
-
-        harness.controller.requestZoomMarks { result in
-            marks.value = result
-            received.fulfill()
-        }
-        await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings(), ["\(TmuxZoomOwner.marksQuery)\n"])
-
-        harness.controller.pump(Data(responseBlock(
-            commandNumber: &nextCommandNumber,
-            body: "@0 1 \(owner.id)\n@1 1 another-phone\n@2 0 \n"
-        ).utf8))
-        await fulfillment(of: [received], timeout: 1)
-
-        XCTAssertEqual(marks.value, [
-            TmuxZoomMark(windowID: 0, zoomed: true, isOwn: true),
-            TmuxZoomMark(windowID: 1, zoomed: true, isOwn: false),
-            TmuxZoomMark(windowID: 2, zoomed: false, isOwn: false),
-        ])
-    }
-
-    func testForgettingZoomMarksLeavesTheZoomAlone() async throws {
-        let owner = Self.zoomOwner
-        let harness = try await readyController(
-            listWindowsBody: Self.twoZoomedWindows,
-            expectedPaneCount: 4,
-            zoomOwner: owner
-        )
-
-        harness.controller.requestForgetZoomMarks(windowIDs: [1])
-        await drain(harness.controller)
-
-        XCTAssertEqual(
-            harness.recorder.takeStrings(),
-            ["\(owner.clearMarkCommand(windowID: 1))\n"]
-        )
+        XCTAssertEqual(harness.recorder.takeStrings(), [Self.ensureUnzoomed(0, owner) + "\n"])
     }
 
     func testGlobalDefaultSendsNothingWhenEveryWindowAlreadyMatches() async throws {
@@ -820,35 +559,36 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
             expectedPaneCount: 4
         )
 
-        harness.controller.requestSetWindowsZoomed(
-            windowIDs: [0, 1],
-            zoomed: true
-        )
+        harness.controller.setZoomMultipaneWindowsByDefault(true)
         await drain(harness.controller)
 
         XCTAssertTrue(harness.recorder.takeStrings().isEmpty)
     }
 
-    func testLatestGlobalZoomSettingRunsAfterAnInFlightZoom() async throws {
+    func testLatestGlobalZoomSettingGoesOutWithoutWaitingForAnInFlightZoom() async throws {
         let harness = try await readyController(
             listWindowsBody: Self.twoPaneUnzoomedWindow,
             expectedPaneCount: 2
         )
         var nextCommandNumber = harness.nextCommandNumber
 
-        harness.controller.requestSetWindowsZoomed(windowIDs: [1], zoomed: true)
-        harness.controller.requestSetWindowsZoomed(windowIDs: [1], zoomed: false)
+        harness.controller.setZoomMultipaneWindowsByDefault(true)
+        harness.controller.setZoomMultipaneWindowsByDefault(false)
         await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings(), ["resize-pane -Z -t %1\n"])
+        XCTAssertEqual(
+            harness.recorder.takeStrings(),
+            ["resize-pane -t @1 ; resize-pane -Z -t @1\n", "resize-pane -t @1\n"]
+        )
 
         let layout = "9c1f,83x44,0,0{41x44,0,0,1,41x44,42,0,2}"
         harness.controller.pump(Data(
-            (responseBlock(commandNumber: &nextCommandNumber)
+            (responseBlocks(count: 3, commandNumber: &nextCommandNumber)
                 + "%layout-change @1 \(layout) b7de,83x44,0,0,1 *Z\n").utf8
         ))
         await drain(harness.controller)
 
-        XCTAssertEqual(harness.recorder.takeStrings(), ["resize-pane -Z -t @1\n"])
+        // Zooming widened pane 1, so its terminal is recaptured from tmux.
+        XCTAssertEqual(harness.recorder.takeStrings(), [Self.paneRecapture(1)])
     }
 
     func testGlobalZoomIsNotDiscardedByLaterPaneNavigation() async throws {
@@ -859,26 +599,30 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         var nextCommandNumber = harness.nextCommandNumber
 
         harness.controller.requestSelectPane(paneID: 2)
-        harness.controller.requestSetWindowsZoomed(windowIDs: [1], zoomed: true)
+        harness.controller.setZoomMultipaneWindowsByDefault(true)
         harness.controller.requestSelectPane(paneID: 1)
         await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings(), ["select-pane -t %2\n"])
+        XCTAssertEqual(
+            harness.recorder.takeStrings(),
+            ["select-pane -Z -t %2\n", "resize-pane -t @1 ; resize-pane -Z -t @1\n"]
+        )
 
         harness.controller.pump(Data(
             ("%window-pane-changed @1 %2\n"
                 + responseBlock(commandNumber: &nextCommandNumber)).utf8
         ))
         await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings(), ["resize-pane -Z -t %2\n"])
+        XCTAssertEqual(harness.recorder.takeStrings(), ["select-pane -Z -t %1\n"])
 
         let layout = "9c1f,83x44,0,0{41x44,0,0,1,41x44,42,0,2}"
         harness.controller.pump(Data(
-            (responseBlock(commandNumber: &nextCommandNumber)
+            (responseBlocks(count: 2, commandNumber: &nextCommandNumber)
                 + "%layout-change @1 \(layout) b7df,83x44,0,0,2 *Z\n").utf8
         ))
         await drain(harness.controller)
 
-        XCTAssertEqual(harness.recorder.takeStrings(), ["select-pane -Z -t %1\n"])
+        // Zooming widened pane 2, so its terminal is recaptured from tmux.
+        XCTAssertEqual(harness.recorder.takeStrings(), [Self.paneRecapture(2)])
     }
 
     func testWindowNavigationCoalescesRollbackToLatestWindow() async throws {
@@ -910,7 +654,7 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         harness.controller.requestSelectPane(paneID: 2)
         await drain(harness.controller)
 
-        XCTAssertEqual(harness.recorder.takeStrings(), ["select-pane -t %2\n"])
+        XCTAssertEqual(harness.recorder.takeStrings(), ["select-pane -Z -t %2\n"])
     }
 
     func testUnzoomedPaneSelectionDoesNotReplaceTerminal() async throws {
@@ -979,13 +723,23 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
             "the renderer reporting the already-submitted initial grid must do no work"
         )
 
+        var nextCommandNumber = harness.nextCommandNumber
         harness.controller.setClientSize(cols: 83, rows: 40)
         await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings(), ["refresh-client -C 83x40\n"])
+        XCTAssertEqual(harness.recorder.takeStrings(), [Self.clientResize(cols: 83, rows: 40)])
 
         harness.controller.setClientSize(cols: 100, rows: 40)
         await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings(), ["refresh-client -C 100x40\n"])
+        XCTAssertTrue(
+            harness.recorder.takeStrings().isEmpty,
+            "a resize waits for the reply to the one in flight"
+        )
+
+        harness.controller.pump(Data(
+            responseBlocks(count: 3, commandNumber: &nextCommandNumber).utf8
+        ))
+        await drain(harness.controller)
+        XCTAssertEqual(harness.recorder.takeStrings(), [Self.clientResize(cols: 100, rows: 40)])
     }
 
     func testClientSizeBeforeStartBecomesLatestInitialGrid() async throws {
@@ -1043,13 +797,18 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
             listWindowsBody: Self.onePaneWindow,
             expectedPaneCount: 1
         )
+        var nextCommandNumber = harness.nextCommandNumber
         harness.controller.setClientSize(cols: 100, rows: 40)
         harness.controller.setClientSize(cols: 83, rows: 44)
         await drain(harness.controller)
-        XCTAssertEqual(
-            harness.recorder.takeStrings(),
-            ["refresh-client -C 100x40\n", "refresh-client -C 83x44\n"]
-        )
+        XCTAssertEqual(harness.recorder.takeStrings(), [Self.clientResize(cols: 100, rows: 40)])
+
+        // The newest size goes out once the resize in flight is answered.
+        harness.controller.pump(Data(
+            responseBlocks(count: 3, commandNumber: &nextCommandNumber).utf8
+        ))
+        await drain(harness.controller)
+        XCTAssertEqual(harness.recorder.takeStrings(), [Self.clientResize(cols: 83, rows: 44)])
     }
 
     func testActiveViewportClaimDoesNothingWhenWindowMatchesClientSize() async throws {
@@ -1101,11 +860,12 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         ))
         await drain(harness.controller)
 
+        // Another client resized the pane, so its terminal is recaptured.
         XCTAssertTrue(harness.controller.sendInput(paneID: 0, Data("a".utf8)))
         await drain(harness.controller)
         XCTAssertEqual(
             harness.recorder.takeStrings(),
-            ["select-window\nsend-keys -H -t %0 61\n"]
+            [Self.paneRecapture(0), "select-window\nsend-keys -H -t %0 61\n"]
         )
 
         XCTAssertTrue(harness.controller.sendInput(paneID: 0, Data("b".utf8)))
@@ -1116,6 +876,9 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
             "key repeat must not enqueue duplicate viewport claims"
         )
 
+        harness.controller.pump(Data(
+            responseBlocks(count: 5, commandNumber: &nextCommandNumber).utf8
+        ))
         harness.controller.pump(Data(
             "%layout-change @0 \(desktopLayout) \(desktopLayout) *\n".utf8
         ))
@@ -1145,8 +908,64 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         await drain(harness.controller)
         XCTAssertEqual(
             harness.recorder.takeStrings(),
-            ["select-window\nsend-keys -H -t %0 64\n"]
+            [Self.paneRecapture(0), "select-window\nsend-keys -H -t %0 64\n"]
         )
+    }
+
+    /// The size this client asked for the window under the software keyboard is its own doing, also while tmux still
+    /// shows it after the size is cleared. A size another client gives the window afterwards is claimed back before
+    /// the next key, as on a window the keyboard never sized.
+    func testInputClaimsTheWindowBackFromAnotherClientAfterTheKeyboardSizeIsCleared() async throws {
+        let harness = try await readyController(
+            listWindowsBody: Self.onePaneWindow,
+            expectedPaneCount: 1,
+            tmuxVersion: "3.3"
+        )
+        let controller = harness.controller
+        var nextCommandNumber = harness.nextCommandNumber
+        // Answers every command written so far and returns what was written.
+        func answerWrites() async -> String {
+            let writes = harness.recorder.takeStrings().joined()
+            let count = writes.split(separator: "\n").reduce(0) { $0 + $1.components(separatedBy: " ; ").count }
+            controller.pump(Data(responseBlocks(count: count, commandNumber: &nextCommandNumber).utf8))
+            await drain(controller)
+            return writes
+        }
+        func showWindow(_ layout: String) async {
+            controller.pump(Data("%layout-change @0 \(layout) \(layout) *\n".utf8))
+            await drain(controller)
+            _ = await answerWrites()
+        }
+        func type(_ text: String) async -> String {
+            XCTAssertTrue(controller.sendInput(paneID: 0, Data(text.utf8)))
+            await drain(controller)
+            return await answerWrites()
+        }
+
+        controller.setKeyboardWindowSize((windowID: 0, cols: 83, rows: 25), unsupported: {
+            XCTFail("tmux 3.3 sizes one window")
+        })
+        await drain(controller)
+        let asked = await answerWrites()
+        XCTAssertTrue(asked.contains("refresh-client -C @0:83x25"), asked)
+        await showWindow("b7dd,83x25,0,0,0")
+        let underKeyboard = await type("a")
+        XCTAssertFalse(underKeyboard.contains("select-window"), "the keyboard's size is this client's own")
+        XCTAssertTrue(underKeyboard.contains("send-keys -H -t %0 61"), underKeyboard)
+
+        controller.setKeyboardWindowSize(nil, unsupported: {})
+        await drain(controller)
+        let cleared = await answerWrites()
+        XCTAssertTrue(cleared.contains("refresh-client -C @0:"), cleared)
+        let clearing = await type("b")
+        XCTAssertFalse(clearing.contains("select-window"), "tmux shows the cleared size until it applies the client's")
+        XCTAssertTrue(clearing.contains("send-keys -H -t %0 62"), clearing)
+
+        await showWindow("d4fd,189x49,0,0,0")
+        let afterTakeover = await type("c")
+        let claim = try XCTUnwrap(afterTakeover.range(of: "select-window\n"), "another client's size is claimed back")
+        let key = try XCTUnwrap(afterTakeover.range(of: "send-keys -H -t %0 63"), afterTakeover)
+        XCTAssertLessThan(claim.lowerBound, key.lowerBound, "the claim goes before the key")
     }
 
     func testSelectedViewportResizePublishesRefreshThenClaimInOneWrite() async throws {
@@ -1164,7 +983,7 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
 
         XCTAssertEqual(
             harness.recorder.takeStrings(),
-            ["refresh-client -C 100x40\nselect-window\n"]
+            [Self.clientResize(cols: 100, rows: 40) + "select-window\n"]
         )
     }
 
@@ -1188,7 +1007,7 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
 
         XCTAssertEqual(
             harness.recorder.takeStrings(),
-            ["refresh-client -C 100x40\nselect-window\n"]
+            [Self.clientResize(cols: 100, rows: 40) + "select-window\n"]
         )
     }
 
@@ -1206,9 +1025,10 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         harness.controller.requestNewWindow()
         await drain(harness.controller)
 
+        // Another client resized the pane, so its terminal is recaptured.
         XCTAssertEqual(
             harness.recorder.takeStrings(),
-            ["select-window\nnew-window\n"]
+            [Self.paneRecapture(0), "select-window\nnew-window\n"]
         )
     }
 
@@ -1226,36 +1046,38 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         await drain(harness.controller)
         XCTAssertEqual(harness.recorder.takeStrings(), ["new-window\n"])
 
-        harness.controller.requestSplit(paneID: 0, direction: .right, zoom: false)
+        harness.controller.requestSplit(paneID: 0, direction: .right)
         await drain(harness.controller)
         XCTAssertEqual(harness.recorder.takeStrings(), ["split-window -h -t %0\n"])
 
-        harness.controller.requestSplit(paneID: 0, direction: .right, zoom: true)
+        harness.controller.setZoomMultipaneWindowsByDefault(true)
+        harness.controller.requestSplit(paneID: 0, direction: .right)
         await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings(), ["split-window -h -Z -t %0\n"])
+        XCTAssertEqual(
+            harness.recorder.takeStrings(),
+            ["split-window -h -t %0 ; resize-pane -t @0 ; resize-pane -Z -t @0\n"]
+        )
     }
 
-    func testZoomingSplitReportsOwnershipAfterTmuxAcceptsIt() async throws {
+    func testZoomingSplitWithoutAnOwnerIsNotReleased() async throws {
         let harness = try await readyController(
             listWindowsBody: Self.onePaneWindow,
             expectedPaneCount: 1
         )
         var nextCommandNumber = harness.nextCommandNumber
-        let zoomCreated = expectation(description: "zooming split accepted")
 
-        harness.controller.requestSplit(
-            paneID: 0,
-            direction: .right,
-            zoom: true,
-            onZoomCreated: { zoomCreated.fulfill() }
-        )
+        harness.controller.setZoomMultipaneWindowsByDefault(true)
+        harness.controller.requestSplit(paneID: 0, direction: .right)
         await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings(), ["split-window -h -Z -t %0\n"])
+        XCTAssertEqual(
+            harness.recorder.takeStrings(),
+            ["split-window -h -t %0 ; resize-pane -t @0 ; resize-pane -Z -t @0\n"]
+        )
 
-        harness.controller.pump(Data(responseBlock(
-            commandNumber: &nextCommandNumber
-        ).utf8))
-        await fulfillment(of: [zoomCreated], timeout: 1)
+        harness.controller.pump(Data(responseBlocks(count: 3, commandNumber: &nextCommandNumber).utf8))
+        harness.controller.requestReleaseZoom()
+        await drain(harness.controller)
+        XCTAssertTrue(harness.recorder.takeStrings().isEmpty)
     }
 
     func testOwnedSplitThatCreatesTheZoomMarksItsWindow() async throws {
@@ -1266,24 +1088,25 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
             zoomOwner: owner
         )
         var nextCommandNumber = harness.nextCommandNumber
-        let zoomCreated = expectation(description: "zooming split accepted")
 
-        harness.controller.requestSplit(
-            paneID: 0,
-            direction: .right,
-            zoom: true,
-            onZoomCreated: { zoomCreated.fulfill() }
-        )
+        harness.controller.setZoomMultipaneWindowsByDefault(true)
+        harness.controller.requestSplit(paneID: 0, direction: .right)
         await drain(harness.controller)
         XCTAssertEqual(
             harness.recorder.takeStrings(),
-            ["split-window -h -Z -t %0 ; \(owner.markIfZoomedCommand(windowID: 0))\n"]
+            [
+                "split-window -h -t %0 ; \(owner.claimCommand(windowID: 0)) ; resize-pane -t @0 ; "
+                    + "resize-pane -Z -t @0 ; \(owner.readbackCommand(windowID: 0))\n",
+            ]
         )
 
-        harness.controller.pump(Data(responseBlock(
-            commandNumber: &nextCommandNumber
-        ).utf8))
-        await fulfillment(of: [zoomCreated], timeout: 1)
+        harness.controller.pump(Data(
+            (responseBlocks(count: 4, commandNumber: &nextCommandNumber)
+                + responseBlock(commandNumber: &nextCommandNumber, body: "@0 1 \(owner.id)\n")).utf8
+        ))
+        harness.controller.requestReleaseZoom()
+        await drain(harness.controller)
+        XCTAssertEqual(harness.recorder.takeStrings(), [Self.ensureUnzoomed(0, owner) + "\n"])
     }
 
     func testZoomedInactivePaneCloseBatchesDeleteAndRezoom() async throws {
@@ -1297,7 +1120,7 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
 
         assertCommandWrite(
             harness.recorder.takeStrings(),
-            command: "kill-pane -t %1 ; resize-pane -Z -t @0"
+            command: "kill-pane -t %1 ; resize-pane -t @0 ; resize-pane -Z -t @0"
         )
     }
 
@@ -1311,7 +1134,7 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         await drain(harness.controller)
         XCTAssertEqual(
             harness.recorder.takeStrings(),
-            ["kill-pane -t %0 ; resize-pane -Z -t @0\n"]
+            ["kill-pane -t %0 ; resize-pane -t @0 ; resize-pane -Z -t @0\n"]
         )
 
         let layout = "9c1f,83x44,0,0{41x44,0,0,1,41x44,42,0,2}"
@@ -1322,7 +1145,12 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         ))
         await drain(harness.controller)
 
-        XCTAssertTrue(harness.recorder.takeStrings().isEmpty)
+        // Closing the zoomed pane widened the other two, so both are
+        // recaptured; no further tmux mutation is sent.
+        XCTAssertEqual(
+            harness.recorder.takeStrings().joined(),
+            Self.paneRecapture(1) + Self.paneRecapture(2)
+        )
     }
 
     func testZoomedTwoPaneCloseLeavesSinglePaneUnzoomed() async throws {
@@ -1334,7 +1162,10 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         harness.controller.requestClosePane(paneID: 0)
         await drain(harness.controller)
 
-        XCTAssertEqual(harness.recorder.takeStrings(), ["kill-pane -t %0\n"])
+        XCTAssertEqual(
+            harness.recorder.takeStrings(),
+            ["kill-pane -t %0 ; resize-pane -t @0 ; resize-pane -Z -t @0\n"]
+        )
     }
 
     func testNormalPaneCloseWaitsForExpandedTopologyBeforeAnotherClose() async throws {
@@ -1377,7 +1208,13 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
 
         harness.controller.requestClosePane(paneID: 2)
         await drain(harness.controller)
-        XCTAssertEqual(harness.recorder.takeStrings(), ["kill-pane -t %2\n"])
+
+        // Pane 2 took the closed pane's space, so its terminal was
+        // recaptured before the close went out.
+        XCTAssertEqual(
+            harness.recorder.takeStrings(),
+            [Self.paneRecapture(2), "kill-pane -t %2\n"]
+        )
     }
 
     func testWindowCloseWaitsForAuthoritativeRemovalBeforeAnotherClose() async throws {
@@ -1420,7 +1257,7 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         await drain(harness.controller)
         XCTAssertEqual(
             harness.recorder.takeStrings(),
-            ["resize-pane -Z -t %1\n"]
+            ["resize-pane -t %1 ; resize-pane -Z -t %1\n"]
         )
 
         let hydrationEnd = harness.firstHydrationCommandNumber + harness.hydrationCommandCount
@@ -1441,10 +1278,10 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
             })
         )
 
-        controller.requestCopyMode(paneID: 1)
+        controller.requestNewWindow()
 
         try await waitUntil("detached request failure was not reported") {
-            await recorder.requests().contains(.copyMode)
+            await recorder.requests().contains(.newWindow)
         }
         await shutDown(controller)
     }
@@ -1518,37 +1355,186 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         await fulfillment(of: [completed], timeout: 1)
     }
 
-    func testTrackedLiteralInputUsesOneEscapedTmuxArgument() async throws {
+    /// A paste goes through a tmux buffer of this client's own. tmux answers every command of it,
+    /// and only the paste's own reply completes it: tmux has then run the paste.
+    func testPasteGoesThroughATmuxBufferAndCompletesWithThePaste() async throws {
         let harness = try await readyController(
             listWindowsBody: Self.onePaneWindow,
             expectedPaneCount: 1
         )
-        let completed = expectation(description: "tracked literal input completed")
-        let payload = "\u{1B}[200~paste \"$HOME\"\n🙂\u{1B}[201~"
+        let completions = PasteCompletionRecorder()
 
-        XCTAssertTrue(harness.controller.sendTrackedLiteralInput(
+        XCTAssertTrue(harness.controller.sendPaste(
             paneID: 0,
-            Data(payload.utf8),
+            "paste \"$HOME\"\n🙂",
+            completion: { completions.append($0) }
+        ))
+        await drain(harness.controller)
+        let commands = harness.recorder.takeStrings().joined().split(separator: "\n").map(String.init)
+        XCTAssertEqual(commands.count, 4)
+        let buffer = try XCTUnwrap(commands.dropFirst().first?.split(separator: " ").dropFirst(2).first.map(String.init))
+        XCTAssertTrue(buffer.hasPrefix("remux-paste-"), buffer)
+        XCTAssertEqual(commands[0], "copy-mode -q -t %0")
+        XCTAssertEqual(commands[1], "set-buffer -b \(buffer) -- \"paste \\042\\044HOME\\042\\012🙂\"")
+        XCTAssertTrue(commands[2].contains(" 'paste-buffer -p -b \(buffer) -t %0' "), commands[2])
+        XCTAssertEqual(commands[3], "delete-buffer -b \(buffer)")
+
+        // Leaving the mode and setting the buffer are answered first.
+        var commandNumber = harness.nextCommandNumber
+        harness.controller.pump(Data(responseBlocks(count: 2, commandNumber: &commandNumber).utf8))
+        await drain(harness.controller)
+        XCTAssertEqual(completions.results, [])
+
+        harness.controller.pump(Data(responseBlock(commandNumber: &commandNumber).utf8))
+        await drain(harness.controller)
+        XCTAssertEqual(completions.results, [true])
+
+        // Deleting the buffer completes nothing more.
+        harness.controller.pump(Data(responseBlock(commandNumber: &commandNumber).utf8))
+        await drain(harness.controller)
+        XCTAssertEqual(completions.results, [true])
+        XCTAssertTrue(harness.recorder.takeStrings().isEmpty)
+    }
+
+    /// When tmux refuses a paste, the paste fails, the failure is reported once, and what tmux
+    /// answers next still belongs to the next command.
+    func testPasteTmuxRefusesFailsOnce() async throws {
+        let failures = RequestFailureRecorder()
+        let harness = try await readyController(
+            listWindowsBody: Self.onePaneWindow,
+            expectedPaneCount: 1,
+            callbacks: .init(onRequestFailed: { request in
+                Task { await failures.append(request) }
+            })
+        )
+        let completions = PasteCompletionRecorder()
+
+        XCTAssertTrue(harness.controller.sendPaste(
+            paneID: 0,
+            "text",
+            completion: { completions.append($0) }
+        ))
+        let tracked = expectation(description: "the input after the paste completed")
+        XCTAssertTrue(harness.controller.sendTrackedInput(
+            paneID: 0,
+            Data([0x0D]),
             completion: { succeeded in
                 XCTAssertTrue(succeeded)
-                completed.fulfill()
+                tracked.fulfill()
             }
         ))
         await drain(harness.controller)
-        XCTAssertEqual(
-            harness.recorder.takeStrings(),
-            [
-                "send-keys -l -t %0 -- \"\\033[200\\176paste \\042\\044HOME"
-                    + "\\042\\012🙂\\033[201\\176\"\n"
-            ]
+        _ = harness.recorder.takeStrings()
+
+        // Leaving the mode, setting the buffer, the paste (refused), deleting the buffer, the input.
+        var commandNumber = harness.nextCommandNumber
+        harness.controller.pump(Data((
+            responseBlocks(count: 2, commandNumber: &commandNumber)
+                + errorBlock(commandNumber: &commandNumber, body: "refused")
+                + responseBlocks(count: 2, commandNumber: &commandNumber)
+        ).utf8))
+        await fulfillment(of: [tracked], timeout: 1)
+
+        XCTAssertEqual(completions.results, [false])
+        try await waitUntil("the failed paste was not reported") {
+            await failures.requests() == [.sendInput]
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        let reported = await failures.requests()
+        XCTAssertEqual(reported, [.sendInput], "one failed paste is one failure")
+    }
+
+    func testAnEmptyPasteSendsNothing() async throws {
+        let harness = try await readyController(
+            listWindowsBody: Self.onePaneWindow,
+            expectedPaneCount: 1
         )
 
-        let commandNumber = harness.nextCommandNumber
-        harness.controller.pump(Data(
-            ("%begin \(commandNumber) \(commandNumber) 1\n"
-                + "%end \(commandNumber) \(commandNumber) 1\n").utf8
-        ))
-        await fulfillment(of: [completed], timeout: 1)
+        XCTAssertFalse(harness.controller.sendPaste(paneID: 0, "", completion: { _ in
+            XCTFail("an empty paste has nothing to complete")
+        }))
+        await drain(harness.controller)
+        XCTAssertTrue(harness.recorder.takeStrings().isEmpty)
+    }
+
+    // MARK: Render holds
+
+    /// A program's synchronized output holds its pane's drawing. One that never ends its hold has it ended after the
+    /// timeout, and the pane is woken without any more output; output after that holds nothing.
+    func testARenderHoldThatNeverEndsEndsAfterTheTimeout() async throws {
+        let wakes = PaneWakeCounter()
+        let harness = try await readyController(
+            listWindowsBody: Self.onePaneWindow,
+            expectedPaneCount: 1,
+            callbacks: wakes.callbacks,
+            renderHoldTimeout: .milliseconds(200)
+        )
+
+        harness.controller.pump(Data("%output %0 \\033[?2026hframe\n".utf8))
+        try await waitUntil("the held output didn't reach the pane") { wakes.count == 1 }
+        try await waitUntil("the hold didn't time out") { wakes.count == 2 }
+
+        harness.controller.pump(Data("%output %0 more\n".utf8))
+        try await waitUntil("the output didn't reach the pane") { wakes.count == 3 }
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(wakes.count, 3)
+    }
+
+    /// A hold the output ends, later or within the same output, leaves nothing to time out.
+    func testARenderHoldTheOutputEndsWakesNothingMore() async throws {
+        let wakes = PaneWakeCounter()
+        let harness = try await readyController(
+            listWindowsBody: Self.onePaneWindow,
+            expectedPaneCount: 1,
+            callbacks: wakes.callbacks,
+            renderHoldTimeout: .milliseconds(200)
+        )
+
+        harness.controller.pump(Data("%output %0 \\033[?2026hA\n".utf8))
+        harness.controller.pump(Data("%output %0 B\\033[?2026l\n".utf8))
+        harness.controller.pump(Data("%output %0 \\033[?2026hC\\033[?2026l\n".utf8))
+        try await waitUntil("the output didn't reach the pane") { wakes.count == 3 }
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(wakes.count, 3)
+    }
+
+    /// Each hold restarts the timeout, so a program that draws every frame inside a hold, faster than the timeout,
+    /// isn't cut off; the last hold times out once its output stops.
+    func testEachNewRenderHoldRestartsTheTimeout() async throws {
+        let wakes = PaneWakeCounter()
+        let harness = try await readyController(
+            listWindowsBody: Self.onePaneWindow,
+            expectedPaneCount: 1,
+            callbacks: wakes.callbacks
+        )
+
+        harness.controller.pump(Data("%output %0 \\033[?2026hF\n".utf8))
+        for frame in 1...6 {
+            try await Task.sleep(for: .milliseconds(250))
+            harness.controller.pump(Data("%output %0 \\033[?2026l\\033[?2026hF\(frame)\n".utf8))
+        }
+        await drain(harness.controller)
+        try await Task.sleep(for: .milliseconds(100))
+        // One wake per frame, none from a timeout while the frames came.
+        XCTAssertEqual(wakes.count, 7)
+        try await waitUntil("the last hold didn't time out", timeout: .seconds(3)) { wakes.count == 8 }
+    }
+
+    /// A hold pending when the session shuts down is dropped with it.
+    func testAPendingRenderHoldEndsWithTheSession() async throws {
+        let wakes = PaneWakeCounter()
+        let harness = try await readyController(
+            listWindowsBody: Self.onePaneWindow,
+            expectedPaneCount: 1,
+            callbacks: wakes.callbacks,
+            renderHoldTimeout: .milliseconds(200)
+        )
+
+        harness.controller.pump(Data("%output %0 \\033[?2026hframe\n".utf8))
+        try await waitUntil("the held output didn't reach the pane") { wakes.count == 1 }
+        await shutDown(harness.controller)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(wakes.count, 1)
     }
 
     private struct ReadyControllerHarness {
@@ -1564,23 +1550,35 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         let recorder: ControllerOutboundRecorder
         let firstHydrationCommandNumber: Int
         let hydrationCommandCount: Int
+        /// The hydration's commands, in the order tmux answers them.
+        let hydrationCommands: [String]
     }
 
+    /// With an owner, the attach also reads every window's zoom mark, which
+    /// tmux answers with `zoomMarks`.
     private func readyController(
         listWindowsBody: String,
         expectedPaneCount: Int,
         callbacks: TmuxSessionController.Callbacks = .init(),
-        zoomOwner: TmuxZoomOwner? = nil
+        zoomOwner: TmuxZoomOwner? = nil,
+        zoomMarks: String = "",
+        renderHoldTimeout: DispatchTimeInterval = TmuxSessionController.defaultRenderHoldTimeout,
+        tmuxVersion: String = "3.1"
     ) async throws -> ReadyControllerHarness {
         let harness = try await hydratingController(
             listWindowsBody: listWindowsBody,
             expectedPaneCount: expectedPaneCount,
             callbacks: callbacks,
-            zoomOwner: zoomOwner
+            zoomOwner: zoomOwner,
+            renderHoldTimeout: renderHoldTimeout,
+            tmuxVersion: tmuxVersion
         )
-        let hydrationEnd = harness.firstHydrationCommandNumber + harness.hydrationCommandCount
-        let hydration = (harness.firstHydrationCommandNumber..<hydrationEnd)
-            .map { "%begin \($0) \($0) 1\n%end \($0) \($0) 1\n" }
+        let hydration = harness.hydrationCommands.enumerated()
+            .map { index, command in
+                let number = harness.firstHydrationCommandNumber + index
+                let body = command == TmuxZoomOwner.marksQuery ? zoomMarks : ""
+                return "%begin \(number) \(number) 1\n\(body)%end \(number) \(number) 1\n"
+            }
             .joined()
         harness.controller.pump(Data(hydration.utf8))
         await drain(harness.controller)
@@ -1598,11 +1596,17 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         listWindowsBody: String,
         expectedPaneCount: Int,
         callbacks: TmuxSessionController.Callbacks = .init(),
-        zoomOwner: TmuxZoomOwner? = nil
+        zoomOwner: TmuxZoomOwner? = nil,
+        renderHoldTimeout: DispatchTimeInterval = TmuxSessionController.defaultRenderHoldTimeout,
+        tmuxVersion: String = "3.1"
     ) async throws -> HydratingControllerHarness {
         let runtime = try GhosttyKitRuntime()
         let recorder = ControllerOutboundRecorder()
-        let controller = TmuxSessionController(callbacks: callbacks, zoomOwner: zoomOwner)
+        let controller = TmuxSessionController(
+            callbacks: callbacks,
+            zoomOwner: zoomOwner,
+            renderHoldTimeout: renderHoldTimeout
+        )
         addTeardownBlock {
             await withCheckedContinuation { continuation in
                 controller.shutdown { continuation.resume() }
@@ -1628,20 +1632,17 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
             ]
         )
         controller.pump(Data(
-            ("%begin 2 2 1\n3.1\n%end 2 2 1\n"
+            ("%begin 2 2 1\n\(tmuxVersion)\n%end 2 2 1\n"
                 + "%begin 3 3 1\n%end 3 3 1\n"
                 + "%begin 4 4 1\n\(listWindowsBody)%end 4 4 1\n").utf8
         ))
         await drain(controller)
         let hydrationWrites = recorder.takeStrings()
-        let hydrationOutbound = hydrationWrites.joined()
-        let hydrationCommandCount = hydrationOutbound
+        let hydrationCommands = hydrationWrites.joined()
             .split(separator: "\n")
-            .reduce(0) { count, line in
-                count + 1 + line.components(separatedBy: " ; ").count - 1
-            }
+            .flatMap { $0.components(separatedBy: " ; ") }
         XCTAssertEqual(
-            hydrationCommandCount,
+            hydrationCommands.filter { $0 != TmuxZoomOwner.marksQuery }.count,
             1 + expectedPaneCount * 4,
             "hydration must use one pane-state scan and four captures per pane"
         )
@@ -1651,7 +1652,8 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
             controller: controller,
             recorder: recorder,
             firstHydrationCommandNumber: firstHydrationCommandNumber,
-            hydrationCommandCount: hydrationCommandCount
+            hydrationCommandCount: hydrationCommands.count,
+            hydrationCommands: hydrationCommands
         )
     }
 
@@ -1659,6 +1661,42 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         defer { commandNumber += 1 }
         return "%begin \(commandNumber) \(commandNumber) 1\n"
             + "%end \(commandNumber) \(commandNumber) 1\n"
+    }
+
+    /// The tmux client samples every pane around `refresh-client -C` so it
+    /// can repeat tmux's resize of each pane.
+    private static func clientResize(cols: Int, rows: Int) -> String {
+        let sample = "list-panes -s -F '#{pane_id};#{pane_width};#{pane_height};"
+            + "#{cursor_x};#{cursor_y};#{history_size};#{alternate_on};"
+            + "#{?#{||:#{&&:#{window_zoomed_flag},#{pane_active}},#{&&:#{pane_at_top},#{pane_at_left}}},"
+            + "#{window_layout};#{?window_zoomed_flag,#{window_visible_layout},},;}'"
+        return "\(sample) ; refresh-client -C \(cols)x\(rows) ; \(sample)\n"
+    }
+
+    /// The tmux client recaptures a shown pane that something other than its
+    /// own client resize resized. The fixtures report tmux 3.1, which can't
+    /// pause a pane, so the snapshot group goes out directly.
+    private static func paneRecapture(_ paneID: Int) -> String {
+        "display-message -p -t %\(paneID) -F '#{pane_id};#{pane_width};#{pane_height};"
+            + "#{cursor_x};#{cursor_y};#{cursor_flag};#{cursor_shape};#{cursor_colour};"
+            + "#{cursor_blinking};#{alternate_on};#{alternate_saved_x};#{alternate_saved_y};"
+            + "#{insert_flag};#{wrap_flag};#{keypad_flag};#{keypad_cursor_flag};#{origin_flag};"
+            + "#{mouse_all_flag};#{mouse_button_flag};#{mouse_standard_flag};#{mouse_utf8_flag};"
+            + "#{mouse_sgr_flag};#{history_size};"
+            + "#{scroll_region_upper};#{scroll_region_lower};#{pane_tabs};"
+            + "#{?pane_in_mode,,#{?#{==:#{extended-keys},off},,#{pane_key_mode}}};"
+            + "#{pane_current_command};#{pane_current_path}'"
+            + " ; capture-pane -p -e -N -q -S -2000 -E -1 -t %\(paneID)"
+            + " ; capture-pane -p -e -N -a -q -t %\(paneID)"
+            + " ; capture-pane -p -e -N -q -t %\(paneID)"
+            + " ; capture-pane -p -P -C -t %\(paneID)\n"
+    }
+
+    /// Empty replies for each command of `count` command groups' members.
+    private func responseBlocks(count: Int, commandNumber: inout Int) -> String {
+        var blocks = ""
+        for _ in 0..<count { blocks += responseBlock(commandNumber: &commandNumber) }
+        return blocks
     }
 
     private func responseBlock(
@@ -1806,6 +1844,16 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
         serverID: UUID(uuidString: "0D9F2A6C-5E1B-4C07-9A3D-8B6E2F4C1A75")!
     )
 
+    private static func ensureZoomed(_ windowID: TmuxWindowID, _ owner: TmuxZoomOwner) -> String {
+        "\(owner.claimCommand(windowID: windowID)) ; resize-pane -t @\(windowID.rawValue) ; "
+            + "resize-pane -Z -t @\(windowID.rawValue) ; \(owner.readbackCommand(windowID: windowID))"
+    }
+
+    private static func ensureUnzoomed(_ windowID: TmuxWindowID, _ owner: TmuxZoomOwner) -> String {
+        "resize-pane -t @\(windowID.rawValue) ; \(owner.forgetCommand(windowID: windowID)) ; "
+            + owner.readbackCommand(windowID: windowID)
+    }
+
     private static let onePaneWindow = windowRecord(
         id: 0,
         active: true,
@@ -1846,6 +1894,22 @@ final class TmuxSessionControllerClientSizeTests: XCTestCase {
     }
 }
 
+/// Counts the controller's wakes of the active pane 0, delivered on the main queue.
+@MainActor
+private final class PaneWakeCounter {
+    private(set) var count = 0
+
+    var callbacks: TmuxSessionController.Callbacks {
+        var callbacks = TmuxSessionController.Callbacks()
+        callbacks.onActivePaneChanged = { [self] paneID, _, _ in
+            MainActor.assumeIsolated {
+                if paneID == 0 { count += 1 }
+            }
+        }
+        return callbacks
+    }
+}
+
 private actor RequestFailureRecorder {
     private var recordedRequests: [TmuxSessionController.Request] = []
 
@@ -1855,6 +1919,19 @@ private actor RequestFailureRecorder {
 
     func requests() -> [TmuxSessionController.Request] {
         recordedRequests
+    }
+}
+
+private final class PasteCompletionRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [Bool] = []
+
+    func append(_ succeeded: Bool) {
+        lock.withLock { recorded.append(succeeded) }
+    }
+
+    var results: [Bool] {
+        lock.withLock { recorded }
     }
 }
 
@@ -1910,8 +1987,4 @@ private final class ControllerTopologyRecorder: @unchecked Sendable {
     var latest: TmuxSessionController.TopologySnapshot? {
         lock.withLock { snapshots.last }
     }
-}
-
-private final class MarksBox: @unchecked Sendable {
-    var value: [TmuxZoomMark] = []
 }

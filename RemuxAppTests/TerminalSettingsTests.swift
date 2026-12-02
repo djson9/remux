@@ -2,21 +2,6 @@ import XCTest
 @testable import Remux
 
 final class TerminalSettingsTests: XCTestCase {
-    func testWindowKeyboardChoiceOverridesEitherGlobalDefault() {
-        for defaultValue in [true, false] {
-            XCTAssertEqual(WindowTapKeyboardBehavior.useDefault.showsKeyboard(defaultValue: defaultValue), defaultValue)
-            XCTAssertTrue(WindowTapKeyboardBehavior.show.showsKeyboard(defaultValue: defaultValue))
-            XCTAssertFalse(WindowTapKeyboardBehavior.hide.showsKeyboard(defaultValue: defaultValue))
-        }
-    }
-
-    func testWindowKeyboardQueryKeepsWindowsSeparateAndIgnoresInvalidValues() {
-        let settings = TmuxWindowTapKeyboard.settings(from: "@0 hide\n@1 show\n@2 \n@3 invalid\ninvalid hide\n")
-        XCTAssertEqual(settings, [TmuxWindowID(0): .hide, TmuxWindowID(1): .show])
-        XCTAssertEqual(TmuxWindowTapKeyboard.command(windowID: 1, behavior: .useDefault),
-                       "set-option -w -u -t @1 @remux-dev-tap-keyboard")
-    }
-
     func testDefaultSettingsProduceNoGhosttyConfig() {
         XCTAssertNil(TerminalSettings.default.ghosttyConfigContents)
     }
@@ -50,51 +35,46 @@ final class TerminalSettingsTests: XCTestCase {
         XCTAssertFalse(settings.allowInsecureRSAHostKeys)
         XCTAssertFalse(settings.zoomMultipaneWindowsByDefault)
         XCTAssertEqual(settings.toolbarKeys, .default)
-        XCTAssertTrue(settings.showKeyboardOnTerminalTap)
     }
 
-    func testToolbarKeysExposeCompactAndAccessibleTitles() {
-        XCTAssertEqual(TerminalToolbarKey.control.toolbarTitle, "ctrl")
-        XCTAssertEqual(TerminalToolbarKey.control.settingsTitle, "Control")
-        XCTAssertEqual(TerminalToolbarKey.pageDown.toolbarTitle, "pgdn")
-        XCTAssertEqual(TerminalToolbarKey.pageDown.settingsTitle, "Page Down")
+    func testHapticsAreOnByDefaultAndForSettingsSavedBeforeThem() throws {
+        XCTAssertTrue(TerminalSettings.default.vibratesForBellsAndAgents)
+        XCTAssertTrue(TerminalSettings.default.vibratesForKeysAndButtons)
+
+        let data = Data(#"{"fontSize":16,"theme":"remuxLight"}"#.utf8)
+        let settings = try JSONDecoder().decode(TerminalSettings.self, from: data)
+
+        XCTAssertTrue(settings.vibratesForBellsAndAgents)
+        XCTAssertTrue(settings.vibratesForKeysAndButtons)
     }
 
-    func testToolbarKeysReuseShortcutKeyDomainForTerminalEvents() {
-        let mappings: [(TerminalToolbarKey, ShortcutKey, GhosttySurfaceKeyEvent.KeyCode)] = [
-            (.escape, .escape, .escape),
-            (.tab, .tab, .tab),
-            (.enter, .enter, .enter),
-            (.backspace, .backspace, .backspace),
-            (.delete, .delete, .delete),
-            (.arrowUp, .arrowUp, .arrowUp),
-            (.arrowDown, .arrowDown, .arrowDown),
-            (.arrowLeft, .arrowLeft, .arrowLeft),
-            (.arrowRight, .arrowRight, .arrowRight),
-            (.home, .home, .home),
-            (.end, .end, .end),
-            (.pageUp, .pageUp, .pageUp),
-            (.pageDown, .pageDown, .pageDown),
-        ]
+    func testEachHapticsSwitchIsSavedOnItsOwn() throws {
+        for (bells, keys) in [(false, true), (true, false), (false, false)] {
+            var settings = TerminalSettings.default
+            settings.vibratesForBellsAndAgents = bells
+            settings.vibratesForKeysAndButtons = keys
 
-        for (toolbarKey, shortcutKey, keyCode) in mappings {
-            XCTAssertEqual(toolbarKey.shortcutKey, shortcutKey)
-            XCTAssertEqual(shortcutKey.ghosttyKeyCode, keyCode)
+            let decoded = try JSONDecoder().decode(TerminalSettings.self, from: JSONEncoder().encode(settings))
+
+            XCTAssertEqual(decoded, settings)
         }
-        XCTAssertNil(TerminalToolbarKey.control.shortcutKey)
     }
 
-    func testToolbarKeysAllowDuplicatesAndNoControl() {
-        let keys = TerminalToolbarKeys(
-            first: .escape,
-            second: .escape,
-            third: .pageDown
-        )
+    func testKeyLayoutsSavedByEarlierBuildsGiveWayToTheDefault() throws {
+        let twoPages = Data(#"{"fontSize":16,"theme":"remuxLight","toolbarKeys":{"pages":[{"first":"control","second":"escape","third":"tab"},{"first":"shiftTab","second":"shift","third":"alt"}]}}"#.utf8)
+        let onePage = Data(#"{"fontSize":16,"theme":"remuxLight","toolbarKeys":{"first":"escape","second":"control","third":"home"}}"#.utf8)
 
-        XCTAssertEqual(keys.values, [.escape, .escape, .pageDown])
-        XCTAssertFalse(keys.containsControl)
-        XCTAssertEqual(keys.summary, "Escape, Escape, Page Down")
-        XCTAssertEqual(keys.compactSummary, "esc · esc · pgdn")
+        for data in [twoPages, onePage] {
+            let settings = try JSONDecoder().decode(TerminalSettings.self, from: data)
+            XCTAssertEqual(settings.toolbarKeys, .default)
+            XCTAssertEqual(settings.fontSize, 16)
+            XCTAssertEqual(settings.theme, .remuxLight)
+        }
+
+        var customized = TerminalSettings.default
+        customized.toolbarKeys = TerminalToolbarKeys(first: .pageUp, second: .pageDown, third: .home)
+        let saved = try JSONDecoder().decode(TerminalSettings.self, from: JSONEncoder().encode(customized))
+        XCTAssertEqual(saved.toolbarKeys, customized.toolbarKeys)
     }
 
     func testTerminalAppearanceComparisonIgnoresNonAppearanceSettings() {
@@ -116,16 +96,10 @@ final class TerminalSettingsTests: XCTestCase {
             theme: .remuxDark,
             toolbarKeys: TerminalToolbarKeys(first: .escape, second: .tab, third: .enter)
         )
-        let tapKeyboardChanged = TerminalSettings(
-            fontSize: 13,
-            theme: .remuxDark,
-            showKeyboardOnTerminalTap: false
-        )
 
         XCTAssertTrue(settings.hasSameTerminalAppearance(as: rsaOnly))
         XCTAssertTrue(settings.hasSameTerminalAppearance(as: multipaneDefaultChanged))
         XCTAssertTrue(settings.hasSameTerminalAppearance(as: toolbarKeysChanged))
-        XCTAssertTrue(settings.hasSameTerminalAppearance(as: tapKeyboardChanged))
         XCTAssertFalse(settings.hasSameTerminalAppearance(as: fontChanged))
         XCTAssertFalse(settings.hasSameTerminalAppearance(as: themeChanged))
     }

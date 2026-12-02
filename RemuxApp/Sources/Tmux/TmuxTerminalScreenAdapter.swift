@@ -3,59 +3,6 @@ import CoreGraphics
 import Foundation
 import GhosttyKit
 
-struct TmuxMultipaneZoomDefaultPolicy {
-    var isEnabled = false
-    private var resolvedWindowIDs: Set<TmuxWindowID> = []
-
-    init(isEnabled: Bool = false) {
-        self.isEnabled = isEnabled
-    }
-
-    mutating func setEnabled(_ enabled: Bool) -> Bool {
-        guard enabled != isEnabled else { return false }
-        isEnabled = enabled
-        resolvedWindowIDs.removeAll(keepingCapacity: true)
-        return true
-    }
-
-    mutating func windowIDsNeedingChange(
-        in topology: TmuxSessionController.TopologySnapshot,
-        includingMatchingWindows: Bool = false
-    ) -> [TmuxWindowID] {
-        var targets: [TmuxWindowID] = []
-
-        for window in topology.windows {
-            var paneCount = 0
-            for pane in topology.panes where pane.windowID == window.id {
-                paneCount += 1
-                if paneCount == 2 { break }
-            }
-            guard paneCount == 2 else {
-                resolvedWindowIDs.remove(window.id)
-                continue
-            }
-            guard !resolvedWindowIDs.contains(window.id),
-                  window.activePaneID != nil
-            else { continue }
-
-            resolvedWindowIDs.insert(window.id)
-            if includingMatchingWindows || window.zoomed != isEnabled {
-                targets.append(window.id)
-            }
-        }
-        return targets
-    }
-
-    mutating func recordWindowChoice(_ windowID: TmuxWindowID) {
-        resolvedWindowIDs.insert(windowID)
-    }
-
-    mutating func reset() {
-        resolvedWindowIDs.removeAll(keepingCapacity: false)
-    }
-}
-
-
 /// Presents a `TmuxTerminalSession` through the `GhosttyTerminalScreenModeling`
 /// boundary so `GhosttySurfaceScreen` renders it.
 ///
@@ -80,25 +27,14 @@ final class TmuxTerminalScreenAdapter: ObservableObject {
     private var activeManagedPaneID: TmuxPaneID?
     private var pendingFocusedPaneID: TmuxPaneID?
     private var initialViewportHandler: ((CGSize, CGFloat, Bool) -> Void)?
-    private var viewportStabilityHandler: ((Bool) -> Void)?
+    private var keyboardViewportHandler: ((GhosttyKeyboardViewportRequest?) -> Void)?
     private var latestViewportMeasurement: GhosttyTerminalViewportMeasurement?
     private var cachedTopologySnapshot = GhosttyRuntimeSurfaceTopologySnapshot.empty
-    private var ownedZoomWindowIDs: Set<TmuxWindowID> = []
-    private var pendingZoomOwnershipWindowIDs: Set<TmuxWindowID> = []
-    private var pendingOwnedZoomPreservation: (windowID: TmuxWindowID, paneID: TmuxPaneID)?
-    private var didAdoptZoomMarks = false
-    private var multipaneZoomDefault = TmuxMultipaneZoomDefaultPolicy()
-    private var windowTapKeyboardSettings: [TmuxWindowID: WindowTapKeyboardBehavior] = [:]
-    private var confirmedWindowTapKeyboardSettings: [TmuxWindowID: WindowTapKeyboardBehavior] = [:]
-    private var didLoadWindowTapKeyboardSettings = false
-    private var isLoadingWindowTapKeyboardSettings = false
-    private var tapKeyboardRevision: UInt64 = 0
-    private var tapKeyboardMutationRevisions: [TmuxWindowID: UInt64] = [:]
-    private var tapKeyboardConfirmedRevisions: [TmuxWindowID: UInt64] = [:]
 
-    private var commandFailureMessage: String?
-    private(set) var commandFailureEvent: GhosttyTerminalCommandFailureEvent?
-    private var commandFailureToken: UInt64 = 0
+    private lazy var commandFailure = GhosttyTerminalNotice { [weak self] in
+        self?.objectWillChange.send()
+    }
+
     private(set) var externalNavigationRevision: UInt64 = 0
 
     private var subscriptions: [AnyCancellable] = []
@@ -109,13 +45,13 @@ final class TmuxTerminalScreenAdapter: ObservableObject {
         session: TmuxTerminalSession,
         zoomMultipaneWindowsByDefault: Bool = false,
         initialViewportHandler: @escaping (CGSize, CGFloat, Bool) -> Void,
-        viewportStabilityHandler: @escaping (Bool) -> Void
+        keyboardViewportHandler: @escaping (GhosttyKeyboardViewportRequest?) -> Void = { _ in }
     ) {
         self.session = session
         self.controller = session.controller
-        multipaneZoomDefault.isEnabled = zoomMultipaneWindowsByDefault
+        setZoomMultipaneWindowsByDefault(zoomMultipaneWindowsByDefault)
         self.initialViewportHandler = initialViewportHandler
-        self.viewportStabilityHandler = viewportStabilityHandler
+        self.keyboardViewportHandler = keyboardViewportHandler
 
         session.$state
             .sink { [weak self] _ in self?.objectWillChange.send() }
@@ -124,18 +60,6 @@ final class TmuxTerminalScreenAdapter: ObservableObject {
             .sink { [weak self] topology in
                 guard let self, let session = self.session else { return }
                 self.latestTopology = topology
-                if let topology {
-                    self.reconcileZoomOwnership(with: topology)
-                    self.applyMultipaneZoomDefaultIfNeeded(to: topology)
-                    self.adoptZoomMarksOnce()
-                    if !self.didLoadWindowTapKeyboardSettings {
-                        self.refreshWindowTapKeyboardSettings()
-                    }
-                } else {
-                    self.ownedZoomWindowIDs.removeAll()
-                    self.pendingZoomOwnershipWindowIDs.removeAll()
-                    self.pendingOwnedZoomPreservation = nil
-                }
                 self.rebuildTopologySnapshot()
                 self.reconcileManagedSurfaces(
                     sessionSurfaces: session.surfacesByPaneID,
@@ -166,21 +90,6 @@ final class TmuxTerminalScreenAdapter: ObservableObject {
                 if request == .selectPane {
                     self?.cancelPendingPaneFocus()
                 }
-                if request == .zoomPane {
-                    self?.pendingZoomOwnershipWindowIDs.removeAll()
-                }
-                if request == .closePane,
-                   let self,
-                   let preservation = pendingOwnedZoomPreservation {
-                    pendingOwnedZoomPreservation = nil
-                    if latestTopology?.windows.first(where: {
-                        $0.id == preservation.windowID
-                    })?.zoomed
-                        != true {
-                        ownedZoomWindowIDs.remove(preservation.windowID)
-                        controller?.requestForgetZoomMarks(windowIDs: [preservation.windowID])
-                    }
-                }
                 self?.presentCommandFailure(for: request)
             }
             .store(in: &subscriptions)
@@ -196,23 +105,12 @@ final class TmuxTerminalScreenAdapter: ObservableObject {
         subscriptions.removeAll()
         managedSurfacesByPaneID.removeAll()
         activeManagedSurface = nil
-        ownedZoomWindowIDs.removeAll()
-        pendingZoomOwnershipWindowIDs.removeAll()
-        pendingOwnedZoomPreservation = nil
-        didAdoptZoomMarks = false
-        multipaneZoomDefault.reset()
-        windowTapKeyboardSettings.removeAll()
-        confirmedWindowTapKeyboardSettings.removeAll()
-        tapKeyboardMutationRevisions.removeAll()
-        tapKeyboardConfirmedRevisions.removeAll()
-        didLoadWindowTapKeyboardSettings = false
-        isLoadingWindowTapKeyboardSettings = false
         activeManagedPaneID = nil
         pendingFocusedPaneID = nil
         session = nil
         controller = nil
         initialViewportHandler = nil
-        viewportStabilityHandler = nil
+        keyboardViewportHandler = nil
         latestViewportMeasurement = nil
         latestTopology = nil
         cachedTopologySnapshot = Self.emptyTopologySnapshot
@@ -247,6 +145,7 @@ final class TmuxTerminalScreenAdapter: ObservableObject {
                 windowGrid: nil,
                 cellMetrics: latestViewportMeasurement?.cellMetrics,
                 panes: [],
+                paneLines: [],
                 focusedSurfaceID: activeManagedSurface?.id,
                 isServerZoomed: false,
                 windowCount: latestTopology?.windows.count ?? 0
@@ -293,6 +192,7 @@ final class TmuxTerminalScreenAdapter: ObservableObject {
             ),
             cellMetrics: latestViewportMeasurement?.cellMetrics,
             panes: panes,
+            paneLines: GhosttyPaneSeparatorLayout.lines(for: panes),
             focusedSurfaceID: activeManagedSurface?.id,
             isServerZoomed: window.zoomed,
             windowCount: topology.windows.count
@@ -447,7 +347,11 @@ final class TmuxTerminalScreenAdapter: ObservableObject {
         let surfaceID = identities.surfaceID(for: paneID)
         let wasAlreadyWrapped = paneSurface.renderer.managedSurface != nil
         let managed = paneSurface.screenSurface(id: surfaceID)
-        if !wasAlreadyWrapped {
+        if wasAlreadyWrapped {
+            // Output reaches a pane of a hidden window without refreshing its scroll state: tmux
+            // refreshes only the active pane as output arrives.
+            managed.refreshInteractionState()
+        } else {
             GhosttyRuntimeTrace.flowEventIfActive(
                 GhosttyRuntimeTrace.paneSwitchFlow,
                 event: "presentation.managedSurface.ready",
@@ -473,39 +377,18 @@ final class TmuxTerminalScreenAdapter: ObservableObject {
     // MARK: Command failures
 
     private func presentCommandFailure(for request: TmuxSessionController.Request) {
-        presentCommandFailure(message: "tmux: \(Self.failureLabel(for: request)) failed")
-    }
-
-    private func presentCommandFailure(message: String) {
-        commandFailureToken &+= 1
-        commandFailureMessage = message
-        commandFailureEvent = GhosttyTerminalCommandFailureEvent(
-            token: commandFailureToken,
-            message: message
-        )
-        objectWillChange.send()
-
-        let token = commandFailureToken
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(4))
-            guard let self, self.commandFailureToken == token else { return }
-            self.commandFailureMessage = nil
-            self.objectWillChange.send()
-        }
+        commandFailure.presentFailure("tmux: \(Self.failureLabel(for: request)) failed")
     }
 
     private static func failureLabel(for request: TmuxSessionController.Request) -> String {
         switch request {
         case .newWindow: "new window"
-        case .reorderWindow: "reorder windows"
-        case .renameWindow: "rename window"
         case .splitPane: "split pane"
         case .closePane: "close pane"
         case .closeWindow: "close window"
         case .selectWindow: "select window"
         case .selectPane: "select pane"
         case .zoomPane: "zoom pane"
-        case .copyMode: "copy mode"
         case .setClientSize: "resize"
         case .sendInput: "input"
         }
@@ -523,17 +406,22 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
         initialViewportHandler?(size, scale, claimActiveViewport)
     }
 
+    func updateKeyboardViewport(_ request: GhosttyKeyboardViewportRequest?) {
+        keyboardViewportHandler?(request)
+    }
+
     var terminalScreenPresentationProjection: GhosttyTerminalScreenPresentationProjection {
         GhosttyTerminalPresentationProjector.terminalScreenPresentationProjection(
             phase: runtimePhase,
             transportWritable: isTransportWritable,
-            commandFailureMessage: commandFailureMessage,
+            commandFailureMessage: commandFailure.failureMessage,
             debugStatus: stateTraceLabel,
             registryDebugSummary: "tmux session stack",
             presentedSurfaceID: activeManagedSurface?.id,
             snapshot: topologySnapshot,
             viewportProjection: terminalViewportPresentationProjection,
-            selectedPanePresentation: session?.presentation(for: effectiveFocusedPaneID) ?? .pending
+            selectedPanePresentation: session?.presentation(for: effectiveFocusedPaneID) ?? .pending,
+            isShown: session?.isSelected ?? false
         )
     }
 
@@ -552,6 +440,10 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
         }
     }
 
+    var commandFailureEvent: GhosttyTerminalCommandFailureEvent? {
+        commandFailure.event
+    }
+
     var stateTraceLabel: String {
         guard let session else { return "released" }
         return switch session.state {
@@ -563,36 +455,19 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
         }
     }
 
-    func setViewportStabilityHint(stable: Bool) {
-        viewportStabilityHandler?(stable)
-    }
-
-    func makePanePreviewSession(
-        leafIDs: [UUID],
-        pixelBudget: GhosttyPanePreviewSession.PixelBudget
-    ) -> GhosttyPanePreviewSession {
+    func makePanePreviewSession(leafIDs: [UUID]) -> GhosttyPanePreviewSession? {
         GhosttyPanePreviewSession(
             leafIDs: leafIDs,
-            pixelBudget: pixelBudget,
             client: GhosttyPanePreviewSession.PreviewClient(
                 capture: { [weak self] leafID, budget in
                     guard let self,
                           let session = self.session,
-                          let paneID = self.identities.paneID(for: leafID),
-                          let pane = self.latestTopology?.panes.first(where: { $0.id == paneID })
-                    else { return nil }
-                    return await session.capturePickerPreview(
-                        paneID: paneID,
-                        columns: pane.width,
-                        rows: pane.height,
-                        budget: budget
-                    )
-                },
-                cancelCapture: { [weak self] leafID in
-                    guard let self,
                           let paneID = self.identities.paneID(for: leafID)
-                    else { return }
-                    self.session?.cancelPickerPreview(paneID: paneID)
+                    else { return nil }
+                    return await session.capturePickerPreview(paneID: paneID, budget: budget)
+                },
+                cancelCapture: { [weak self] _ in
+                    self?.session?.cancelPickerPreview()
                 }
             )
         )
@@ -607,20 +482,45 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
         return nil
     }
 
+    var focusedInputSurfaceID: UUID? {
+        guard preflightFocusedInput() == nil else { return nil }
+        return focusedManagedSurface?.id
+    }
+
     func sendInputToFocusedSurface(_ text: String) -> FocusedTerminalInputSubmissionResult {
         if let preflight = preflightFocusedInput() { return preflight }
         return focusedManagedSurface?.sendInput(text) ?? .noFocusedSurface
     }
 
+    func returnFocusedPaneToLiveRows() {
+        focusedManagedSurface?.scrollViewportToBottom()
+    }
+
     func sendPasteToFocusedSurface(_ text: String) -> FocusedTerminalInputSubmissionResult {
         if let preflight = preflightFocusedInput() { return preflight }
-        return focusedManagedSurface?.sendPaste(text) ?? .noFocusedSurface
+        return sendPaste(text, toPane: activeManagedPaneID)
     }
 
     func sendPaste(_ text: String, to surfaceID: UUID) -> FocusedTerminalInputSubmissionResult {
         guard isTransportWritable else { return .transportUnavailable }
-        guard let managed = managedSurface(for: surfaceID) else { return .noFocusedSurface }
-        return managed.sendPaste(text)
+        return sendPaste(text, toPane: identities.paneID(for: surfaceID))
+    }
+
+    /// tmux does the pasting, since it knows whether the pane's program asked
+    /// for bracketed paste. Like typing, a paste returns the pane's viewport
+    /// to the bottom.
+    private func sendPaste(
+        _ text: String,
+        toPane paneID: TmuxPaneID?
+    ) -> FocusedTerminalInputSubmissionResult {
+        guard let paneID, let controller, let managed = managedSurfacesByPaneID[paneID] else {
+            return .noFocusedSurface
+        }
+        guard !text.isEmpty else { return .empty }
+        guard managed.rendererIsAvailable else { return .surfaceRejected }
+        _ = controller.sendPaste(paneID: paneID, text) { _ in }
+        managed.scrollViewportToBottom()
+        return .accepted
     }
 
     func sendPasteAwaitingCommandCompletion(_ text: String, to surfaceID: UUID) async -> Bool {
@@ -689,6 +589,20 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
         }
         managed.sendMouseScroll(event)
         return .sent
+    }
+
+    /// A tmux pane's history is in its local terminal, which reads the selection itself.
+    func selectedText(in surfaceID: UUID, reportResult: Bool) async -> String? {
+        managedSurface(for: surfaceID)?.controlSurface.readSelection()
+    }
+
+    /// A tmux pane's terminal knows where its lines wrap, so its link match is already whole.
+    func completeLinkSelection(
+        in surfaceID: UUID,
+        at point: CGPoint,
+        selected: GhosttyLongPressSelection
+    ) async -> Bool {
+        true
     }
 
     // MARK: tmux topology actions
@@ -818,26 +732,14 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
             target: "=\(topology.sessionName):@\(windowID).%\(paneID)").url
     }
 
-    func createTopLevel() -> GhosttyTerminalActionOutcome {
+    func createTopLevel(inGroup group: UUID?) -> GhosttyTerminalActionOutcome {
         guard let controller else { return .missingTarget(.host) }
         controller.requestNewWindow()
         return .queued
     }
 
-    func moveTopLevel(_ id: UUID, to targetID: UUID) -> GhosttyTerminalActionOutcome {
-        guard let windowID = identities.windowID(for: id),
-              let targetWindowID = identities.windowID(for: targetID),
-              let controller else { return .missingTarget(.topLevel(id)) }
-        controller.requestMoveWindow(windowID: windowID, targetWindowID: targetWindowID)
-        return .queued
-    }
-
-    func renameTopLevel(_ id: UUID, to name: String) -> GhosttyTerminalActionOutcome {
-        guard let windowID = identities.windowID(for: id), let controller else {
-            return .missingTarget(.topLevel(id))
-        }
-        controller.requestRenameWindow(windowID: windowID, name: name)
-        return .queued
+    func createTopLevelGroup(from group: UUID?) -> GhosttyTerminalActionOutcome {
+        .missingTarget(.host)
     }
 
     func splitFocusedPane(
@@ -845,34 +747,13 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
     ) -> GhosttyTerminalActionOutcome {
         guard let controller,
               let activeManagedPaneID,
-              let topology = latestTopology,
-              let pane = topology.panes.first(where: { $0.id == activeManagedPaneID }),
-              let window = topology.windows.first(where: { $0.id == pane.windowID })
+              latestTopology?.panes.contains(where: { $0.id == activeManagedPaneID }) == true
         else {
             return .missingTarget(.focusedPane)
         }
-        let hasSibling = topology.panes.contains {
-            $0.windowID == window.id && $0.id != pane.id
-        }
-        let appliesDefaultZoom = !hasSibling
-            && !window.zoomed
-            && multipaneZoomDefault.isEnabled
-        let onZoomCreated: (@Sendable () -> Void)?
-        if appliesDefaultZoom {
-            let windowID = window.id
-            onZoomCreated = { [weak self] in
-                DispatchQueue.main.async {
-                    self?.pendingZoomOwnershipWindowIDs.insert(windowID)
-                }
-            }
-        } else {
-            onZoomCreated = nil
-        }
         controller.requestSplit(
             paneID: activeManagedPaneID,
-            direction: TmuxSessionController.SplitDirection(actionDirection: direction),
-            zoom: window.zoomed || appliesDefaultZoom,
-            onZoomCreated: onZoomCreated
+            direction: TmuxSessionController.SplitDirection(actionDirection: direction)
         )
         return .queued
     }
@@ -886,143 +767,23 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
         else {
             return .missingTarget(.focusedPane)
         }
-        multipaneZoomDefault.recordWindowChoice(activeWindowID)
-        controller.requestSetPaneZoomed(
-            paneID: activeManagedPaneID,
-            zoomed: zoomed,
-            onZoomSubmitted: { [weak self] windowID in
-                DispatchQueue.main.async {
-                    self?.pendingZoomOwnershipWindowIDs.insert(windowID)
-                }
-            }
-        )
+        controller.requestSetPaneZoomed(paneID: activeManagedPaneID, zoomed: zoomed)
         return .queued
     }
 
     func setZoomMultipaneWindowsByDefault(_ enabled: Bool) {
-        guard multipaneZoomDefault.setEnabled(enabled), let latestTopology else { return }
-        applyMultipaneZoomDefaultIfNeeded(
-            to: latestTopology,
-            includingMatchingWindows: true
-        )
-    }
-
-    private func applyMultipaneZoomDefaultIfNeeded(
-        to topology: TmuxSessionController.TopologySnapshot,
-        includingMatchingWindows: Bool = false
-    ) {
-        let windowIDs = multipaneZoomDefault.windowIDsNeedingChange(
-            in: topology,
-            includingMatchingWindows: includingMatchingWindows
-        )
-        guard !windowIDs.isEmpty else { return }
-        controller?.requestSetWindowsZoomed(
-            windowIDs: windowIDs,
-            zoomed: multipaneZoomDefault.isEnabled,
-            onZoomSubmitted: { [weak self] windowIDs in
-                DispatchQueue.main.async {
-                    self?.pendingZoomOwnershipWindowIDs.formUnion(windowIDs)
-                }
-            }
-        )
+        controller?.setZoomMultipaneWindowsByDefault(enabled)
     }
 
     /// The session is ending: undo the zooms Remux made. A runtime replaced by
     /// a new attempt skips this; the new attempt adopts them from their marks.
     func releaseZoomOwnership() {
-        var releasedWindowIDs = ownedZoomWindowIDs
-        releasedWindowIDs.formUnion(pendingZoomOwnershipWindowIDs)
-        guard !releasedWindowIDs.isEmpty else { return }
-        controller?.requestReleaseZoom(
-            windowIDs: releasedWindowIDs.sorted { $0.rawValue < $1.rawValue }
-        )
-    }
-
-    /// Takes back the zooms this owner made on an earlier attachment (a
-    /// reconnect, a replaced runtime, or an app restart), and forgets marks
-    /// whose zoom is already gone.
-    private func adoptZoomMarksOnce() {
-        guard !didAdoptZoomMarks, let controller else { return }
-        didAdoptZoomMarks = true
-        controller.requestZoomMarks { [weak self] marks in
-            DispatchQueue.main.async {
-                self?.adoptZoomMarks(marks)
-            }
-        }
-    }
-
-    private func adoptZoomMarks(_ marks: [TmuxZoomMark]) {
-        let adoption = TmuxZoomMarkAdoption(
-            marks: marks,
-            zoomedWindowIDs: Set(latestTopology?.windows.filter(\.zoomed).map(\.id) ?? []),
-            zoomingWindowIDs: pendingZoomOwnershipWindowIDs.union(ownedZoomWindowIDs)
-        )
-        ownedZoomWindowIDs.formUnion(adoption.adoptedWindowIDs)
-        if !adoption.forgottenWindowIDs.isEmpty {
-            controller?.requestForgetZoomMarks(windowIDs: adoption.forgottenWindowIDs)
-        }
-    }
-
-    private func reconcileZoomOwnership(
-        with topology: TmuxSessionController.TopologySnapshot
-    ) {
-        if let preservation = pendingOwnedZoomPreservation {
-            if let window = topology.windows.first(where: {
-                $0.id == preservation.windowID
-            }) {
-                let paneWasRemoved = !topology.panes.contains(where: {
-                    $0.id == preservation.paneID
-                })
-                if paneWasRemoved, window.zoomed {
-                    self.pendingOwnedZoomPreservation = nil
-                }
-            } else {
-                self.pendingOwnedZoomPreservation = nil
-                ownedZoomWindowIDs.remove(preservation.windowID)
-            }
-        }
-
-        var completedOwnershipWindowIDs: Set<TmuxWindowID> = []
-        for windowID in pendingZoomOwnershipWindowIDs {
-            if let window = topology.windows.first(where: { $0.id == windowID }) {
-                if window.zoomed {
-                    ownedZoomWindowIDs.insert(windowID)
-                    completedOwnershipWindowIDs.insert(windowID)
-                }
-            } else {
-                completedOwnershipWindowIDs.insert(windowID)
-            }
-        }
-        pendingZoomOwnershipWindowIDs.subtract(completedOwnershipWindowIDs)
-
-        let preservedWindowID = pendingOwnedZoomPreservation?.windowID
-        let unzoomedWindowIDs = ownedZoomWindowIDs.filter { windowID in
-            windowID != preservedWindowID
-                && topology.windows.first(where: { $0.id == windowID })?.zoomed == false
-        }
-        ownedZoomWindowIDs = ownedZoomWindowIDs.filter { windowID in
-            windowID == preservedWindowID
-                || topology.windows.first(where: { $0.id == windowID })?.zoomed == true
-        }
-        // The zoom Remux made is gone; a later zoom on these windows is not its own.
-        if !unzoomedWindowIDs.isEmpty {
-            controller?.requestForgetZoomMarks(
-                windowIDs: unzoomedWindowIDs.sorted { $0.rawValue < $1.rawValue }
-            )
-        }
+        controller?.requestReleaseZoom()
     }
 
     func closePane(_ id: UUID) -> GhosttyTerminalActionOutcome {
         guard let paneID = identities.paneID(for: id), let controller else {
             return .missingTarget(.pane(id))
-        }
-        if let topology = latestTopology,
-           let pane = topology.panes.first(where: { $0.id == paneID }),
-           let window = topology.windows.first(where: { $0.id == pane.windowID }),
-           window.zoomed,
-           topology.panes.lazy.filter({ $0.windowID == window.id }).count > 2,
-           ownedZoomWindowIDs.contains(window.id) {
-            pendingOwnedZoomPreservation = (window.id, paneID)
         }
         controller.requestClosePane(paneID: paneID)
         return .queued
@@ -1036,13 +797,14 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
         return .queued
     }
 
-    func enterFocusedTmuxCopyMode() -> GhosttyTerminalActionOutcome {
-        guard let controller, let activeManagedPaneID else {
-            return .missingTarget(.focusedPane)
-        }
-        controller.requestCopyMode(paneID: activeManagedPaneID)
-        return .queued
-    }
+    /// tmux's server asks nothing before a close.
+    var askedCloseConfirmation: GhosttyCloseConfirmation? { nil }
+
+    func answerAskedCloseConfirmation(agreed: Bool) {}
+
+    func renameTopLevel(_ id: UUID, to name: String) -> Bool { false }
+
+    func renamePane(_ id: UUID, to name: String) -> Bool { false }
 
     // MARK: Selection sheet projections
 
@@ -1103,76 +865,24 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
         )
     }
 
-    func refreshWindowTapKeyboardSettings() {
-        controller?.requestRefreshWindowOrder()
-        guard let controller, latestTopology != nil, !isLoadingWindowTapKeyboardSettings else { return }
-        isLoadingWindowTapKeyboardSettings = true
-        let revision = tapKeyboardRevision
-        controller.requestWindowTapKeyboardSettings { [weak self] settings in
-            Task { @MainActor in
-                guard let self, self.controller === controller else { return }
-                self.isLoadingWindowTapKeyboardSettings = false
-                guard let settings else { return }
-                self.didLoadWindowTapKeyboardSettings = true
-                for window in self.latestTopology?.windows ?? [] {
-                    // A late query must not overwrite a choice made in its menu.
-                    guard (self.tapKeyboardMutationRevisions[window.id] ?? 0) <= revision else { continue }
-                    self.windowTapKeyboardSettings[window.id] = settings[window.id]
-                    self.confirmedWindowTapKeyboardSettings[window.id] = settings[window.id]
-                }
-                self.objectWillChange.send()
-            }
-        }
-    }
-
-    func tapKeyboardBehavior(inTopLevel id: UUID) -> WindowTapKeyboardBehavior {
-        guard let windowID = identities.windowID(for: id) else { return .useDefault }
-        return windowTapKeyboardSettings[windowID] ?? .useDefault
-    }
-
-    func tapKeyboardBehavior(forSurfaceID id: UUID) -> WindowTapKeyboardBehavior {
-        guard let paneID = identities.paneID(for: id),
-              let pane = latestTopology?.panes.first(where: { $0.id == paneID }) else { return .useDefault }
-        return windowTapKeyboardSettings[pane.windowID] ?? .useDefault
-    }
-
-    func setTapKeyboardBehavior(_ behavior: WindowTapKeyboardBehavior, inTopLevel id: UUID) {
-        guard let controller, let windowID = identities.windowID(for: id),
-              latestTopology?.windows.contains(where: { $0.id == windowID }) == true else { return }
-        tapKeyboardRevision &+= 1
-        let revision = tapKeyboardRevision
-        tapKeyboardMutationRevisions[windowID] = revision
-        windowTapKeyboardSettings[windowID] = behavior == .useDefault ? nil : behavior
-        objectWillChange.send()
-        controller.requestSetWindowTapKeyboard(windowID: windowID, behavior: behavior) { [weak self] succeeded in
-            Task { @MainActor in
-                guard let self, self.controller === controller else { return }
-                if succeeded {
-                    guard revision >= (self.tapKeyboardConfirmedRevisions[windowID] ?? 0) else { return }
-                    self.tapKeyboardConfirmedRevisions[windowID] = revision
-                    self.confirmedWindowTapKeyboardSettings[windowID] = behavior == .useDefault ? nil : behavior
-                    if (self.tapKeyboardMutationRevisions[windowID] ?? 0) <= revision {
-                        self.windowTapKeyboardSettings[windowID] = self.confirmedWindowTapKeyboardSettings[windowID]
-                        self.tapKeyboardMutationRevisions[windowID] = revision
-                        self.objectWillChange.send()
-                    }
-                } else if self.tapKeyboardMutationRevisions[windowID] == revision {
-                    self.windowTapKeyboardSettings[windowID] = self.confirmedWindowTapKeyboardSettings[windowID]
-                    self.tapKeyboardMutationRevisions[windowID] = self.tapKeyboardConfirmedRevisions[windowID] ?? 0
-                    self.presentCommandFailure(message: "Couldn't save the keyboard setting. Please try again.")
-                }
-            }
-        }
-    }
-
     var topLevelNoun: GhosttyTopLevelNoun { .window }
 
-    func windowSelectionSheetRenderProjection() -> GhosttyWindowSelectionSheetRenderProjection {
+    /// The windows, each asking before it closes with its panes.
+    func windowSelectionSheetRenderProjection(group: UUID?) -> GhosttyWindowSelectionSheetRenderProjection {
         let projection = GhosttyTerminalPresentationProjector.windowSelectionSheetRenderProjection(
             snapshot: topologySnapshot
         )
         return GhosttyWindowSelectionSheetRenderProjection(
-            windows: projection.windows,
+            windows: projection.windows.map { window in
+                var window = window
+                let panes = window.paneCount == 1 ? "1 pane" : "\(window.paneCount) panes"
+                window.closeConfirmation = GhosttyCloseConfirmation(
+                    title: "Close Window?",
+                    message: "This will close Window \(window.displayIndex) and \(panes).",
+                    action: "Close Window \(window.displayIndex)"
+                )
+                return window
+            },
             selectedWindowID: projection.selectedWindowID,
             previewLeafIDs: capturablePreviewLeafIDs(projection.previewLeafIDs)
         )
@@ -1186,16 +896,28 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
         }
     }
 
+    /// The window's panes; its only pane asks before it closes, since that can close the window.
     func paneSelectionSheetRenderProjection(
         topLevelID: UUID
     ) -> GhosttyPaneSelectionSheetRenderProjection {
         let selectedTopLevelID = topologySnapshot.selectedTopLevelID
-        return GhosttyTerminalPresentationProjector.paneSelectionSheetRenderProjection(
+        let projection = GhosttyTerminalPresentationProjector.paneSelectionSheetRenderProjection(
             topLevelID: topLevelID,
             snapshot: topologySnapshot,
             viewport: selectedTopLevelID == topLevelID
                 ? terminalViewportPresentationProjection
                 : nil
+        )
+        guard projection.paneCount == 1, var pane = projection.panes.first else { return projection }
+        pane.closeConfirmation = GhosttyCloseConfirmation(
+            title: "Close Pane?",
+            message: "This is the only pane in the window, so closing it can close the window too.",
+            action: "Close Pane"
+        )
+        return GhosttyPaneSelectionSheetRenderProjection(
+            panes: [pane],
+            selectedPaneID: projection.selectedPaneID,
+            isServerZoomed: projection.isServerZoomed
         )
     }
 }
@@ -1205,11 +927,10 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
 extension TmuxSessionController.DetachReason {
     var terminalDisconnectReason: TerminalDisconnectReason {
         switch self {
-        case .serverExited(let message):
-            TerminalDisconnectReason(
-                kind: .remoteExit,
-                message: message ?? "tmux server exited"
-            )
+        // tmux ends the client whether the session ended or another client detached this one; reconnecting
+        // attaches if the session is still there and finds out if it isn't.
+        case .serverExited(let reason):
+            TerminalDisconnectReason(kind: .transportIO, message: reason ?? "tmux ended the client")
         case .transportClosed:
             TerminalDisconnectReason(
                 kind: .transportIO,
@@ -1225,6 +946,8 @@ extension TmuxSessionController.DetachReason {
                 kind: .runtime,
                 message: "tmux session sync failed"
             )
+        case .sessionEnded:
+            TerminalDisconnectReason(kind: .sessionEnded, message: "tmux has no session by this name")
         }
     }
 }
@@ -1233,10 +956,7 @@ extension TmuxSessionController.CloseReason {
     var terminalDisconnectReason: TerminalDisconnectReason {
         switch self {
         case .unsupportedVersion(let version):
-            TerminalDisconnectReason(
-                kind: .runtime,
-                message: "unsupported tmux version \(version) (requires 3.1+)"
-            )
+            BackendProblem.unsupportedVersion(version).disconnectReason(for: .tmux)
         }
     }
 }

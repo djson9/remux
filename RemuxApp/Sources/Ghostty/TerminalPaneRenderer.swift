@@ -61,6 +61,8 @@ final class TerminalPaneRenderer {
     private var renderer: NativeRenderer?
     private(set) var managedSurface: GhosttyManagedSurface?
     private var presented = false
+    /// The renderer draws nothing new while set, so its last frame stays on screen (`setHoldsFrame`).
+    private var holdsFrame = false
     private var focused = false
     private var sceneActive = true
     private var lifecycle = Lifecycle.active
@@ -71,16 +73,20 @@ final class TerminalPaneRenderer {
     #endif
     private var rendererIsAvailable = true
     private var hasPublishedFrame = false
+    /// The pane draws its first picture off screen (`prepare()`), until it is presented in a window.
+    private var isPreparing = false
     private var presentationFailure: TerminalDisconnectReason?
     private var firstFrameObservation: NSKeyValueObservation?
     private var firstFrameDeadline: Task<Void, Never>?
     var onPresentationChange: (() -> Void)?
 
+    /// Ready once a frame at the pane's size is in its view: in a window, or drawn off screen for the view to
+    /// show the moment it is attached (`prepare()`).
     var presentation: TerminalPanePresentation {
         if let presentationFailure { return .failed(presentationFailure) }
         guard !isClosing, rendererIsAvailable, renderer != nil,
-              view.window != nil, hasPublishedFrame else { return .pending }
-        return .ready
+              view.window != nil || isPreparing else { return .pending }
+        return hasPublishedFrame ? .ready : .awaitingFrame
     }
 
     private var acceptsInput: Bool {
@@ -118,7 +124,7 @@ final class TerminalPaneRenderer {
               replacementCompletion == nil || !suppressReplacementPublicationForTesting else { return }
         #endif
         guard lifecycle == .active, rendererIsAvailable, presentationFailure == nil,
-              !hasPublishedFrame, presented, sceneActive, view.window != nil,
+              !hasPublishedFrame, isPreparing || (presented && sceneActive && view.window != nil),
               appliedDisplayMetrics == canonicalViewportMetrics,
               let dimensions = GhosttyIOSurfaceFrame.dimensions(in: layer),
               dimensions.width == Int(canonicalViewportMetrics.pixelWidth),
@@ -128,19 +134,22 @@ final class TerminalPaneRenderer {
         firstFrameObservation = nil
         managedSurface?.finishRendererReplacement(isAvailable: true)
         GhosttyRuntimeTrace.diagnostics(
-            "terminalPane.firstFrame \(diagnosticName) attached=true size=\(dimensions.width)x\(dimensions.height)"
+            "terminalPane.firstFrame \(diagnosticName) attached=\(view.window != nil) size=\(dimensions.width)x\(dimensions.height)"
         )
         updatePresentationReadiness()
         finishReplacement(.replaced)
     }
 
-    private func updatePresentationReadiness() {
-        // Both initial presentation and renderer recovery wait only while this
-        // pane can be shown. Hidden/ detached time is not a renderer failure.
-        let awaitingFrame = lifecycle == .active && rendererIsAvailable
-            && presented && sceneActive && view.window != nil
+    /// Both initial presentation and renderer recovery wait only while this pane can be shown, or draws its
+    /// first picture off screen. Hidden or detached time is not a renderer failure.
+    private var isAwaitingFrame: Bool {
+        lifecycle == .active && rendererIsAvailable && sceneActive
+            && (isPreparing || (presented && view.window != nil))
             && !hasPublishedFrame && presentationFailure == nil
-        if !awaitingFrame {
+    }
+
+    private func updatePresentationReadiness() {
+        if !isAwaitingFrame {
             firstFrameDeadline?.cancel()
             firstFrameDeadline = nil
         } else if firstFrameDeadline == nil {
@@ -148,9 +157,7 @@ final class TerminalPaneRenderer {
                 try? await Task.sleep(for: Self.framePublicationTimeout)
                 guard !Task.isCancelled, let self else { return }
                 self.firstFrameDeadline = nil
-                guard self.lifecycle == .active, self.rendererIsAvailable,
-                      self.presented, self.sceneActive, self.view.window != nil,
-                      !self.hasPublishedFrame, self.presentationFailure == nil else { return }
+                guard self.isAwaitingFrame else { return }
                 self.failPresentation(message: "Terminal did not publish its first frame. Reconnect to try again.")
             }
         }
@@ -201,14 +208,23 @@ final class TerminalPaneRenderer {
     }
 
     private final class FramePublicationWait: @unchecked Sendable {
-        let budget: GhosttyPanePreviewSession.PixelBudget
+        let sourceRect: CGRect
         var observation: NSKeyValueObservation?
         var continuation: CheckedContinuation<GhosttyIOSurfaceFrame?, Never>?
         var timeoutTask: Task<Void, Never>?
 
-        init(budget: GhosttyPanePreviewSession.PixelBudget) {
-            self.budget = budget
+        init(sourceRect: CGRect) {
+            self.sourceRect = sourceRect
         }
+    }
+
+    /// What a preview's layout needs of the pane, in the pane's pixels.
+    struct PickerPreviewGeometry {
+        let cellWidth: Int
+        let cellHeight: Int
+        /// The top of the cursor's row; nil without a cursor.
+        let cursorRowTop: CGFloat?
+        let contentScale: CGFloat
     }
 
     private final class PreviewRelay: @unchecked Sendable {
@@ -370,13 +386,14 @@ final class TerminalPaneRenderer {
 
     var rawSurface: ghostty_terminal_surface_t? { renderer?.handle }
 
+    /// The pane's managed surface, made once by its backend: when Herdr admits the renderer, or when
+    /// tmux first shows the pane's window. An existing one is returned as it is.
     func screenSurface(id: UUID, inputSink: any TerminalPaneInputSink) -> GhosttyManagedSurface {
         if let managedSurface {
             precondition(
                 managedSurface.id == id,
                 "managed surface identity must remain stable for one pane"
             )
-            if renderer != nil { managedSurface.refreshInteractionState() }
             return managedSurface
         }
         guard let renderer else {
@@ -403,6 +420,14 @@ final class TerminalPaneRenderer {
         applyPresentationActivity()
     }
 
+    /// Keeps the frame on screen while the pane's terminal passes through states that mustn't show, by drawing
+    /// nothing new until released; focus and readiness are unchanged.
+    func setHoldsFrame(_ holds: Bool) {
+        guard lifecycle != .closed, lifecycle != .closing, holds != holdsFrame else { return }
+        holdsFrame = holds
+        applyPresentationActivity()
+    }
+
     func setFocused(_ focused: Bool) {
         guard lifecycle != .closed, lifecycle != .closing else { return }
         guard self.focused != focused else { return }
@@ -421,17 +446,41 @@ final class TerminalPaneRenderer {
         managedSurface?.refreshInteractionState()
     }
 
+    /// The terminal's interaction state as its renderer reads it now, whether or not a view holds it yet.
+    var interactionState: GhosttySurfaceInteractionState? {
+        renderer?.control.interactionState()
+    }
+
     @discardableResult
     func updateDisplay(metrics: GhosttySurfaceDisplayMetrics) -> Bool {
+        let resized = metrics != canonicalViewportMetrics
         canonicalViewportMetrics = metrics
         // The native replacement owns the old renderer until unregister is
         // acknowledged. Installation and registration apply the latest size.
         guard lifecycle != .replacing else { return true }
         let applied = applyDisplayMetrics(metrics)
-        if applied, let layer = GhosttyIOSurfaceFrame.rendererLayer(in: view.layer) {
+        // A pane drawing off screen draws again at its new size, which its first picture must have.
+        if applied, resized, isPreparing {
+            observeFirstFrame()
+            updatePresentationReadiness()
+            renderer?.control.requestFrame()
+        } else if applied, let layer = GhosttyIOSurfaceFrame.rendererLayer(in: view.layer) {
             recordFirstFrameIfPublished(on: layer)
         }
         return applied
+    }
+
+    /// Has the hidden renderer draw a frame of its terminal at the pane's size, so its view shows a complete
+    /// picture the moment it is attached: `presentation` reads ready once that frame is in, before the view
+    /// is in a window, as a pane of a tab coming on screen needs. Ghostty draws a hidden surface's frame on
+    /// request (`ghostty_terminal_surface_request_frame`). The pane then shows as any other once presented
+    /// in a window.
+    func prepare() {
+        guard lifecycle == .active, !presented, !isPreparing else { return }
+        isPreparing = true
+        guard !hasPublishedFrame else { return updatePresentationReadiness() }
+        updatePresentationReadiness()
+        renderer?.control.requestFrame()
     }
 
     @discardableResult
@@ -606,11 +655,26 @@ final class TerminalPaneRenderer {
         cancelFramePublicationWait()
     }
 
-    func capturePickerPreview(
+    var pickerPreviewGeometry: PickerPreviewGeometry? {
+        guard lifecycle == .active, let renderer else { return nil }
+        let size = renderer.control.currentSize()
+        guard size.cell_width_px > 0, size.cell_height_px > 0 else { return nil }
+        let scale = CGFloat(canonicalViewportMetrics.contentScale)
+        return PickerPreviewGeometry(
+            cellWidth: Int(size.cell_width_px),
+            cellHeight: Int(size.cell_height_px),
+            cursorRowTop: renderer.control.cursorGeometry().map { $0.minY * scale },
+            contentScale: scale
+        )
+    }
+
+    /// The pixels of `sourceRect` in the pane's frame: the frame on screen, or the next one a pane
+    /// that isn't on screen publishes.
+    func capturePickerFrame(
         columns: UInt32,
         rows: UInt32,
-        budget: GhosttyPanePreviewSession.PixelBudget
-    ) async -> CGImage? {
+        sourceRect: CGRect
+    ) async -> GhosttyIOSurfaceFrame? {
         guard lifecycle == .active,
               framePublicationWait == nil,
               replacementCompletion == nil, rendererIsAvailable, presentationFailure == nil,
@@ -624,35 +688,10 @@ final class TerminalPaneRenderer {
                 || isViewportSized(current)
         else { return nil }
 
-        let frame: GhosttyIOSurfaceFrame
         if presented {
-            guard let dimensions = GhosttyIOSurfaceFrame.dimensions(in: rendererLayer),
-                  let sourceRect = previewSourceRect(
-                    width: dimensions.width,
-                    height: dimensions.height,
-                    budget: budget
-                  )
-            else { return nil }
-            guard let published = try? GhosttyIOSurfaceFrame.read(
-                from: rendererLayer,
-                sourceRect: sourceRect
-            ) else { return nil }
-            frame = published
-        } else {
-            guard let published = await matchingPublication(
-                on: rendererLayer, budget: budget
-            )
-            else { return nil }
-            frame = published
+            return try? GhosttyIOSurfaceFrame.read(from: rendererLayer, sourceRect: sourceRect)
         }
-
-        guard let image = await makePreviewImage(
-            from: frame,
-            budget: budget
-        ) else {
-            return nil
-        }
-        return image
+        return await matchingPublication(on: rendererLayer, sourceRect: sourceRect)
     }
 
     func reportRendererFailure() { rendererDidFail() }
@@ -693,11 +732,9 @@ final class TerminalPaneRenderer {
 
     private func currentRendererSnapshot() -> CGImage? {
         guard let layer = GhosttyIOSurfaceFrame.rendererLayer(in: view.layer),
-              let frame = try? GhosttyIOSurfaceFrame.read(from: layer),
-              let width = UInt32(exactly: frame.width),
-              let height = UInt32(exactly: frame.height)
+              let frame = try? GhosttyIOSurfaceFrame.read(from: layer)
         else { return nil }
-        return try? frame.image(maxWidth: width, maxHeight: height)
+        return try? frame.image()
     }
 
     private func applyPresentationActivity() {
@@ -705,14 +742,20 @@ final class TerminalPaneRenderer {
             updatePresentationReadiness()
             return
         }
+        if presented, view.window != nil {
+            isPreparing = false
+        } else if isPreparing, sceneActive, !hasPublishedFrame {
+            // Asked again as the pane's state changes until its first picture is in; Ghostty coalesces requests.
+            renderer?.control.requestFrame()
+        }
         let visible = presented && sceneActive && presentationFailure == nil
         let active = focused && visible
         if let managedSurface {
             managedSurface.setFocused(active)
-            managedSurface.setVisible(visible)
+            managedSurface.setVisible(visible && !holdsFrame)
         } else {
             _ = renderer?.control.setFocused(active)
-            _ = renderer?.control.setVisible(visible)
+            _ = renderer?.control.setVisible(visible && !holdsFrame)
         }
         if let layer = GhosttyIOSurfaceFrame.rendererLayer(in: view.layer) {
             recordFirstFrameIfPublished(on: layer)
@@ -760,6 +803,9 @@ final class TerminalPaneRenderer {
         config.scale_factor = metrics.contentScale
         config.width_px = metrics.pixelWidth
         config.height_px = metrics.pixelHeight
+        // The pane's grid comes from tmux or Herdr and the view is sized to follow it, so the
+        // renderer keeps its last frame while the view still holds another grid.
+        config.backend_sized_grid = true
         config.visible = visible
         config.focused = focused
         return config
@@ -767,7 +813,7 @@ final class TerminalPaneRenderer {
 
     private func matchingPublication(
         on layer: CALayer,
-        budget: GhosttyPanePreviewSession.PixelBudget
+        sourceRect: CGRect
     ) async -> GhosttyIOSurfaceFrame? {
         // Drain stale display invalidation before observing the next renderer
         // publication.
@@ -777,7 +823,7 @@ final class TerminalPaneRenderer {
                 continuation.resume(returning: nil)
                 return
             }
-            let wait = FramePublicationWait(budget: budget)
+            let wait = FramePublicationWait(sourceRect: sourceRect)
             let layerReference = LayerReference(layer)
             let relay = previewRelay
             wait.continuation = continuation
@@ -810,18 +856,12 @@ final class TerminalPaneRenderer {
         layer: CALayer
     ) {
         guard framePublicationWait === wait,
-              let dimensions = GhosttyIOSurfaceFrame.dimensions(in: layer)
+              GhosttyIOSurfaceFrame.dimensions(in: layer) != nil
         else { return }
 
-        guard let sourceRect = previewSourceRect(
-            width: dimensions.width, height: dimensions.height, budget: wait.budget
-        ) else {
-            finishFramePublicationWait(wait, publication: nil)
-            return
-        }
         let frame: GhosttyIOSurfaceFrame
         do {
-            frame = try GhosttyIOSurfaceFrame.read(from: layer, sourceRect: sourceRect)
+            frame = try GhosttyIOSurfaceFrame.read(from: layer, sourceRect: wait.sourceRect)
         } catch {
             GhosttyRuntimeTrace.diagnostics(
                 "terminalPane.frameRead failed \(diagnosticName) error=\(String(describing: error))"
@@ -852,61 +892,6 @@ final class TerminalPaneRenderer {
         finishFramePublicationWait(wait, publication: nil)
     }
 
-    private func makePreviewImage(
-        from frame: GhosttyIOSurfaceFrame,
-        budget: GhosttyPanePreviewSession.PixelBudget
-    ) async -> CGImage? {
-        let diagnosticName = diagnosticName
-        return await Task.detached(priority: .userInitiated) {
-            do {
-                return try frame.image(
-                    maxWidth: budget.width,
-                    maxHeight: budget.height
-                )
-            } catch {
-                GhosttyRuntimeTrace.diagnostics(
-                    "terminalPane.previewRead failed \(diagnosticName) error=\(String(describing: error))"
-                )
-                return nil
-            }
-        }.value
-    }
-
-    private func previewSourceRect(
-        width: Int,
-        height: Int,
-        budget: GhosttyPanePreviewSession.PixelBudget
-    ) -> CGRect? {
-        let viewportAnchor = CGRect(x: 0, y: 0, width: width, height: height)
-        let cropAnchor: CGRect
-        if let cursor = renderer?.control.cursorGeometry() {
-            let scale = CGFloat(canonicalViewportMetrics.contentScale)
-            cropAnchor = CGRect(
-                x: cursor.minX * scale,
-                y: cursor.minY * scale,
-                width: cursor.width * scale,
-                height: cursor.height * scale
-            )
-        } else {
-            cropAnchor = viewportAnchor
-        }
-        let cropWidth = UInt32(clamping: UInt64(budget.width) * 2)
-        let cropHeight = UInt32(clamping: UInt64(budget.height) * 2)
-        return GhosttyIOSurfaceFrame.sourceRect(
-            width: width,
-            height: height,
-            centeredOn: cropAnchor,
-            maxWidth: cropWidth,
-            maxHeight: cropHeight
-        ) ?? GhosttyIOSurfaceFrame.sourceRect(
-            width: width,
-            height: height,
-            centeredOn: viewportAnchor,
-            maxWidth: cropWidth,
-            maxHeight: cropHeight
-        )
-    }
-
     private func isViewportSized(_ size: ghostty_surface_size_s) -> Bool {
         size.width_px == canonicalViewportMetrics.pixelWidth
             && size.height_px == canonicalViewportMetrics.pixelHeight
@@ -929,6 +914,8 @@ final class TerminalPaneRenderer {
             return false
         }
         appliedDisplayMetrics = metrics
+        // Selection geometry is in surface pixels.
+        managedSurface?.notifyLocalSelectionGeometryChanged()
         return true
     }
 

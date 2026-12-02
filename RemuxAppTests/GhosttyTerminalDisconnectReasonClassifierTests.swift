@@ -5,6 +5,23 @@ import XCTest
 @testable import Remux
 
 final class GhosttyTerminalDisconnectReasonClassifierTests: XCTestCase {
+    /// A key made on the device that can't be used here is replaced like credentials the server turned down; one
+    /// the Secure Enclave didn't give back, for no reason it says, isn't one to replace; and a locked device only
+    /// pauses the key, so the session reconnects by itself once it's unlocked.
+    func testDeviceKeyFailuresSayWhatToDo() {
+        let unusable = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(SecureEnclaveSSHError.keyUnusable)
+        XCTAssertEqual(unusable.kind, .authentication)
+        XCTAssertEqual(unusable.message, SecureEnclaveSSHError.keyUnusable.localizedDescription)
+
+        let unreadable = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(SecureEnclaveSSHError.keyUnreadable)
+        XCTAssertEqual(unreadable.kind, .unknown)
+        XCTAssertEqual(unreadable.message, SecureEnclaveSSHError.keyUnreadable.localizedDescription)
+
+        let paused = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(SecureEnclaveSSHError.unavailableWhileLocked)
+        XCTAssertEqual(paused.kind, .transportIO)
+        XCTAssertTrue(paused.allowsAutomaticReconnect)
+    }
+
     func testTransportStartFailureMapsKnownBoundaryErrors() {
         let hostKeyChallenge = SSHHostKeyTrustChallenge(
             kind: .changed,
@@ -77,109 +94,156 @@ final class GhosttyTerminalDisconnectReasonClassifierTests: XCTestCase {
         )
     }
 
-    func testTmuxUnavailableRequiresLauncherMarker() {
-        let cases = [
-            (
-                127,
-                SSHTmuxControlCommandBuilder.tmuxNotFoundMarker,
-                "Install tmux on this server or update Executable Path."
-            ),
-            (
-                126,
-                SSHTmuxControlCommandBuilder.tmuxNotExecutableMarker,
-                "Check the tmux executable and its permissions, then try again."
-            ),
-        ]
+    /// The launch runs on a pty, so what the script and the shell print arrives as startup output, with
+    /// carriage returns. Where nothing can run, the words depend on whether a path is set.
+    func testATmuxThatIsNotThereIsUnavailable() {
+        let failure = SSHTmuxControlTransportError.remoteExit(
+            127,
+            diagnostics: diagnostics(messages: "remux: not found: tmux\r\n")
+        )
 
-        for (status, marker, message) in cases {
-            let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(
-                SSHTmuxControlTransportError.remoteExit(
-                    status,
-                    diagnostics: diagnostics(stderr: "\(marker): /usr/bin/tmux\\x0A")
-                )
+        XCTAssertEqual(
+            GhosttyTerminalDisconnectReasonClassifier.tmuxStartFailure(failure, tmuxPath: nil),
+            TerminalDisconnectReason(
+                kind: .backendUnavailable(.tmux),
+                message: "Remux couldn't find tmux on this server. Install it, or set its path in Edit Server."
             )
-            XCTAssertEqual(reason.kind, .tmuxUnavailable)
-            XCTAssertEqual(reason.message, message)
-        }
+        )
+        XCTAssertEqual(
+            GhosttyTerminalDisconnectReasonClassifier.tmuxStartFailure(failure, tmuxPath: "/opt/tools/tmux"),
+            TerminalDisconnectReason(
+                kind: .backendUnavailable(.tmux),
+                message: "Remux can't run tmux from /opt/tools/tmux. Check the path in Edit Server."
+            )
+        )
     }
 
-    func testTmuxUnavailableMarkerOnAPseudoTerminalArrivesAsStartupOutput() {
-        let diagnostics = SSHTmuxStartupDiagnostics(
-            stdoutByteCount: 48,
+    /// The shell's own line, captured on Debian with dash, follows both copies of the ready marker.
+    func testATmuxTheServerCannotStartShowsTheServersWords() {
+        let reason = GhosttyTerminalDisconnectReasonClassifier.tmuxStartFailure(
+            SSHTmuxControlTransportError.remoteExit(
+                126,
+                diagnostics: diagnostics(
+                    messages: "\r\nremux-ready:1\r\n\r\nremux-ready:1\r\nsh: 1: exec: /opt/tools/tmux: Exec format error\r\n"
+                )
+            ),
+            tmuxPath: "/opt/tools/tmux"
+        )
+
+        XCTAssertEqual(reason, TerminalDisconnectReason(
+            kind: .backendUnavailable(.tmux),
+            message: "Running /opt/tools/tmux failed.",
+            detail: "sh: 1: exec: /opt/tools/tmux: Exec format error"
+        ))
+    }
+
+    /// The login shell failed before the script ran: not tmux's failure, so it's an exit, with the end of
+    /// what the shell printed under it.
+    func testALoginShellThatFailsIsAnExitNotTmuxUnavailable() {
+        let fish = "fish: Unknown command: export\r\n~/.config/fish/config.fish (line 1):\r\nexport LANG=C\r\n^~~~~^\r\n"
+        for (status, output, words) in [
+            (127, fish, "fish: Unknown command: export\n~/.config/fish/config.fish (line 1):\nexport LANG=C\n^~~~~^"),
+            (126, "Welcome to lab\r\n\r\nfish: exec: /bin/sh: Permission denied  \r\n", "Welcome to lab\nfish: exec: /bin/sh: Permission denied"),
+            (1, "This account is currently not available.\n", "This account is currently not available."),
+            (1, (1...8).map { "line \($0)" }.joined(separator: "\n"), (3...8).map { "line \($0)" }.joined(separator: "\n")),
+        ] {
+            let reason = GhosttyTerminalDisconnectReasonClassifier.tmuxStartFailure(
+                SSHTmuxControlTransportError.remoteExit(status, diagnostics: diagnostics(messages: output)),
+                tmuxPath: nil
+            )
+            XCTAssertEqual(reason, TerminalDisconnectReason(
+                kind: .remoteExit,
+                message: "The server closed the connection before tmux started.",
+                detail: words
+            ))
+        }
+
+        let silent = GhosttyTerminalDisconnectReasonClassifier.tmuxStartFailure(
+            SSHTmuxControlTransportError.remoteExit(1, diagnostics: nil),
+            tmuxPath: nil
+        )
+        XCTAssertNil(silent.detail)
+    }
+
+    private func diagnostics(messages: String) -> SSHTmuxStartupDiagnostics {
+        SSHTmuxStartupDiagnostics(
+            stdoutByteCount: messages.utf8.count,
             stderrByteCount: 0,
             extendedDataByteCount: 0,
             stderrPreview: nil,
             extendedDataPreview: nil,
-            startupOutputPreview: "\(SSHTmuxControlCommandBuilder.tmuxNotFoundMarker): tmux\\x0A"
+            startupOutputPreview: nil,
+            messages: messages
         )
-        let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(
-            SSHTmuxControlTransportError.remoteExit(127, diagnostics: diagnostics)
-        )
-
-        XCTAssertEqual(reason.kind, .tmuxUnavailable)
-        XCTAssertEqual(reason.message, "Install tmux on this server or update Executable Path.")
     }
 
-    func testShellFailuresAreNotReportedAsTmuxUnavailable() {
-        for (status, stderr) in [
-            (127, "fish: Unknown command: export\\x0A"),
-            (126, "fish: exec: /bin/sh: Permission denied\\x0A"),
+    /// The server turning the credentials down is told by its type, not by words in an error's text.
+    func testRejectedCredentialsAreAnAuthenticationFailure() {
+        for error in [
+            SSHClientError.allAuthenticationOptionsFailed,
+            .unsupportedPasswordAuthentication,
+            .unsupportedPrivateKeyAuthentication,
+            .unsupportedHostBasedAuthentication,
         ] {
-            let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(
-                SSHTmuxControlTransportError.remoteExit(
-                    status,
-                    diagnostics: diagnostics(stderr: stderr)
-                )
+            XCTAssertEqual(
+                GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(error).kind,
+                .authentication,
+                "\(error)"
             )
-            XCTAssertEqual(reason.kind, .remoteExit)
         }
     }
 
-    private func diagnostics(stderr: String) -> SSHTmuxStartupDiagnostics {
-        SSHTmuxStartupDiagnostics(
-            stdoutByteCount: 0,
-            stderrByteCount: stderr.utf8.count,
-            extendedDataByteCount: 0,
-            stderrPreview: stderr,
-            extendedDataPreview: nil,
-            startupOutputPreview: nil
-        )
-    }
-
-    func testTransportStartFailureMapsAuthenticationTextFallbacks() {
-        for message in [
-            "authentication failed",
-            "bad password",
-            "Permission denied",
-        ] {
+    /// Text that happens to mention signing in is no sign the credentials were turned down: a server whose version
+    /// line says "auth", or a socket the system refused with "Permission denied".
+    func testWordsInAnErrorDontMakeItAnAuthenticationFailure() {
+        for message in ["Protocol mismatch: SSH-1.5-authbox", "bad password prompt", "Permission denied"] {
             XCTAssertEqual(
-                GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(
-                    DescribedError(message)
-                ).kind,
-                .authentication,
+                GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(DescribedError(message)).kind,
+                .unknown,
                 message
             )
         }
     }
 
-    func testTransportStartFailureMapsConnectTimeoutAsServerUnreachable() {
-        let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(
-            ChannelError.connectTimeout(.seconds(30))
-        )
-
-        XCTAssertEqual(reason.kind, .serverUnreachable)
+    /// However the connection failed, it's a server that couldn't be reached, which decides what happens next; the
+    /// cause names it when the system's error says which. The system's words stay in the message, for diagnostics,
+    /// and never reach the detail line, which is for what the server printed.
+    func testAConnectionThatFailedIsUnreachableWithItsCause() {
+        let cases: [(RemuxSSHConnectError, TerminalDisconnectReason.Cause?)] = [
+            (.unreachable(underlying: IOError(errnoCode: ECONNREFUSED, reason: "connect")), .connectionRefused),
+            (.unreachable(underlying: IOError(errnoCode: ETIMEDOUT, reason: "connect")), .noAnswer),
+            (.unreachable(underlying: IOError(errnoCode: EHOSTUNREACH, reason: "connect")), .noAnswer),
+            (.unreachable(underlying: ChannelError.connectTimeout(.seconds(10))), .noAnswer),
+            (.unreachable(underlying: IOError(errnoCode: EACCES, reason: "connect")), nil),
+            (.noSSHResponse, .notResponding),
+        ]
+        for (error, cause) in cases {
+            let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(error)
+            XCTAssertEqual(reason.kind, .serverUnreachable, "\(error)")
+            XCTAssertEqual(reason.cause, cause, "\(error)")
+            XCTAssertNil(reason.detail, "\(error)")
+        }
     }
 
-    func testTailscaleCheckTimeoutIsAuthenticationFailure() {
+    /// New credentials can't fix an expired Tailscale check, so it isn't an authentication failure.
+    func testTailscaleCheckTimeoutIsAnExpiredVerification() {
         let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(
             TailscaleSSHCheckError.verificationTimedOut
         )
 
-        XCTAssertEqual(reason.kind, .authentication)
+        XCTAssertEqual(reason.kind, .verificationExpired)
         XCTAssertEqual(
             reason.message,
             TailscaleSSHCheckError.verificationTimedOut.localizedDescription
         )
+    }
+
+    /// Cancel Connection on a Tailscale check ends the attempt: it isn't retried by itself, as a failure would be.
+    func testACancelledConnectionStaysClosed() {
+        let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(CancellationError())
+
+        XCTAssertEqual(reason.kind, .userClosed)
+        XCTAssertFalse(reason.allowsAutomaticReconnect)
     }
 
     func testTransportStartFailureMapsUnknownFallback() {

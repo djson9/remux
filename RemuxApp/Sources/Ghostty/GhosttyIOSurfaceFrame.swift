@@ -30,6 +30,30 @@ struct GhosttyIOSurfaceFrame: Sendable {
         return layers.count == 1 ? layers[0] : nil
     }
 
+    /// The rows GhosttyKit published with the frame this layer shows: the cursor's row and the bottom of the lowest
+    /// row holding anything, in the layer's points from its top edge; each nil when the frame has none. Nil before
+    /// the first frame. GhosttyKit sets them on the layer in the same main-thread step that sets `contents`, as 16
+    /// bytes: three Float32 values in surface pixels, -1 for none, then a UInt32 layout version.
+    static func publishedRows(in layer: CALayer) -> (cursor: ClosedRange<CGFloat>?, contentBottom: CGFloat?)? {
+        guard let data = layer.value(forKey: publishedRowsKey) as? Data, data.count >= 16 else { return nil }
+        let values = data.withUnsafeBytes { raw in
+            (raw.loadUnaligned(fromByteOffset: 0, as: Float32.self),
+             raw.loadUnaligned(fromByteOffset: 4, as: Float32.self),
+             raw.loadUnaligned(fromByteOffset: 8, as: Float32.self),
+             raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self))
+        }
+        guard values.3 == 1 else { return nil }
+        let scale = max(layer.contentsScale, 1)
+        // A row scrolled partly off the top starts above 0, so a cursor is told apart from none (-1 and -1) by its height.
+        let cursor: ClosedRange<CGFloat>? = values.1 > values.0
+            ? CGFloat(values.0) / scale...CGFloat(values.1) / scale
+            : nil
+        return (cursor, values.2 > 0 ? CGFloat(values.2) / scale : nil)
+    }
+
+    /// The layer key GhosttyKit sets the rows on, only when they differ from the frame before.
+    static let publishedRowsKey = "remuxFrameRows"
+
     static func dimensions(in layer: CALayer) -> (width: Int, height: Int)? {
         guard let surface = iosurface(from: layer) else { return nil }
         return (IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface))
@@ -121,49 +145,9 @@ struct GhosttyIOSurfaceFrame: Sendable {
         )
     }
 
-    static func sourceRect(
-        width: Int,
-        height: Int,
-        centeredOn anchor: CGRect,
-        maxWidth: UInt32,
-        maxHeight: UInt32
-    ) -> CGRect? {
-        guard width > 0, height > 0,
-              maxWidth > 0, maxHeight > 0,
-              anchor.origin.x.isFinite, anchor.origin.y.isFinite,
-              anchor.width.isFinite, anchor.height.isFinite,
-              anchor.width > 0, anchor.height > 0
-        else { return nil }
-
-        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        guard anchor.intersects(bounds) else { return nil }
-
-        let aspectRatio = Double(maxWidth) / Double(maxHeight)
-        var cropWidth = min(Double(width), Double(maxWidth))
-        var cropHeight = min(Double(height), Double(maxHeight))
-        if cropWidth / cropHeight > aspectRatio {
-            cropWidth = cropHeight * aspectRatio
-        } else {
-            cropHeight = cropWidth / aspectRatio
-        }
-
-        let integralWidth = max(1, min(width, Int(cropWidth.rounded(.down))))
-        let integralHeight = max(1, min(height, Int(cropHeight.rounded(.down))))
-        let x = min(
-            max(0, Int((anchor.midX - CGFloat(integralWidth) / 2).rounded(.down))),
-            width - integralWidth
-        )
-        let y = min(
-            max(0, Int((anchor.midY - CGFloat(integralHeight) / 2).rounded(.down))),
-            height - integralHeight
-        )
-        return CGRect(x: x, y: y, width: integralWidth, height: integralHeight)
-    }
-
-    func image(maxWidth: UInt32, maxHeight: UInt32) throws -> CGImage {
-        guard maxWidth > 0, maxHeight > 0,
-              let provider = CGDataProvider(data: bytes as CFData),
-              let source = CGImage(
+    func image() throws -> CGImage {
+        guard let provider = CGDataProvider(data: bytes as CFData),
+              let image = CGImage(
                 width: width,
                 height: height,
                 bitsPerComponent: 8,
@@ -173,35 +157,10 @@ struct GhosttyIOSurfaceFrame: Sendable {
                 bitmapInfo: Self.bitmapInfo,
                 provider: provider,
                 decode: nil,
-                shouldInterpolate: false,
+                shouldInterpolate: true,
                 intent: .defaultIntent
               )
         else { throw ReadError.imageCreationFailed }
-
-        let scale = min(
-            1,
-            min(
-                Double(maxWidth) / Double(source.width),
-                Double(maxHeight) / Double(source.height)
-            )
-        )
-        guard scale < 1 else { return source }
-
-        let targetWidth = max(1, Int((Double(source.width) * scale).rounded(.down)))
-        let targetHeight = max(1, Int((Double(source.height) * scale).rounded(.down)))
-        let targetBytesPerRow = targetWidth * 4
-        guard let context = CGContext(
-            data: nil,
-            width: targetWidth,
-            height: targetHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: targetBytesPerRow,
-            space: Self.colorSpace,
-            bitmapInfo: Self.bitmapInfo.rawValue
-        ) else { throw ReadError.imageCreationFailed }
-        context.interpolationQuality = .medium
-        context.draw(source, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-        guard let image = context.makeImage() else { throw ReadError.imageCreationFailed }
         return image
     }
 
@@ -216,5 +175,39 @@ struct GhosttyIOSurfaceFrame: Sendable {
         let value = contents as CFTypeRef
         guard CFGetTypeID(value) == IOSurfaceGetTypeID() else { return nil }
         return unsafeDowncast(contents as AnyObject, to: IOSurface.self)
+    }
+}
+
+/// Calls `onChange` when GhosttyKit publishes different rows on a renderer layer. GhosttyKit sets them on the main
+/// thread, in the same step that sets the frame's picture, so a move made in `onChange` shows with that picture.
+final class GhosttyFrameRowsObserver: NSObject {
+    let layer: CALayer
+    private let onChange: @MainActor () -> Void
+    private var rows: Data?
+
+    init(layer: CALayer, onChange: @escaping @MainActor () -> Void) {
+        self.layer = layer
+        self.onChange = onChange
+        rows = layer.value(forKey: GhosttyIOSurfaceFrame.publishedRowsKey) as? Data
+        super.init()
+        layer.addObserver(self, forKeyPath: GhosttyIOSurfaceFrame.publishedRowsKey, options: [.new], context: nil)
+    }
+
+    deinit {
+        layer.removeObserver(self, forKeyPath: GhosttyIOSurfaceFrame.publishedRowsKey)
+    }
+
+    override func observeValue(
+        forKeyPath keyPath: String?,
+        of object: Any?,
+        change: [NSKeyValueChangeKey: Any]?,
+        context: UnsafeMutableRawPointer?
+    ) {
+        // A layer notifies twice for each value set on a key it stores.
+        let rows = change?[.newKey] as? Data
+        guard rows != self.rows else { return }
+        self.rows = rows
+        let onChange = onChange
+        MainActor.assumeIsolated { onChange() }
     }
 }

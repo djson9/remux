@@ -43,6 +43,12 @@ struct ActiveTerminalSession: Identifiable, Equatable, Sendable {
 
     mutating func replaceRuntime(source: TerminalReconnectSource) {
         instanceID = UUID()
+        target.opening = source == .restart ? .create : .attach
+        reconnectRuntime(source: source)
+    }
+
+    /// A reconnect that keeps the runtime, which opens a new connection itself.
+    mutating func reconnectRuntime(source: TerminalReconnectSource) {
         runtimeState = .reconnecting(source)
         if !source.isAutomatic {
             automaticReconnectAttemptedSources.removeAll()
@@ -78,10 +84,87 @@ struct TerminalRuntimeAttemptKey: Hashable, Sendable {
 
 /// Why a runtime attempt stops. Ending the session undoes what Remux left on
 /// the server (its zooms); a replacement leaves it for the new attempt, which
-/// adopts it from the server.
+/// adopts it: from tmux's marks on the server, or from the phone's record of
+/// Herdr's.
 enum TerminalRuntimeStopReason: Equatable, Sendable {
     case sessionEnded
     case replacedByNewAttempt
+}
+
+/// The screen model behind one active session, by the session's backend. The root speaks to both
+/// through these operations; the view builds the shared screen over the model's adapter.
+@MainActor
+enum TerminalRuntime {
+    case tmux(TmuxScreenModel)
+    case herdr(HerdrScreenModel)
+
+    var target: SessionTarget {
+        switch self {
+        case .tmux(let model): model.target
+        case .herdr(let model): model.target
+        }
+    }
+
+    /// True when no connection is open or opening, so the root may replace the model.
+    var isDisconnected: Bool {
+        switch self {
+        case .tmux(let model): model.isDisconnected
+        case .herdr(let model): model.isDisconnected
+        }
+    }
+
+    /// Where a preview's file is on the server: an absolute path as printed, a relative one in the current
+    /// directory of the pane it was printed in, which tmux reports when asked and Herdr sends as it changes.
+    func terminalPreviewPathResolver(
+        for candidate: TerminalPreviewCandidate,
+        from surfaceID: UUID
+    ) -> TerminalPreviewSession.PathResolver {
+        switch candidate.target {
+        case .localhost:
+            // Live targets carry their destination; the session never invokes this resolver for them.
+            return { "" }
+        case .file(.absolute(let remotePath)):
+            return { remotePath }
+        case .file(.relative(let path)):
+            let relativePath = TerminalPreviewPath.relative(path)
+            let currentDirectory = switch self {
+            case .tmux(let model): model.paneCurrentDirectory(from: surfaceID)
+            case .herdr(let model): model.paneCurrentDirectory(from: surfaceID)
+            }
+            return { try relativePath.resolved(relativeTo: try await currentDirectory()) }
+        }
+    }
+
+    func handleAppLifecyclePhase(_ phase: GhosttyAppLifecyclePhase) {
+        switch self {
+        case .tmux(let model): model.handleAppLifecyclePhase(phase)
+        case .herdr(let model): model.handleAppLifecyclePhase(phase)
+        }
+    }
+
+    func applyTerminalSettings(_ settings: TerminalSettings) throws {
+        switch self {
+        case .tmux(let model): try model.applyTerminalSettings(settings)
+        case .herdr(let model): try model.applyTerminalSettings(settings)
+        }
+    }
+
+    /// Whether the root shows this session; only a shown session draws. A Herdr session is also shown
+    /// and hidden on the server; a tmux session stays attached either way, and its screen claims the
+    /// viewport once selected.
+    func setSelected(_ selected: Bool) {
+        switch self {
+        case .tmux(let model): model.setSelected(selected)
+        case .herdr(let model): model.setSelected(selected)
+        }
+    }
+
+    func stop(_ reason: TerminalRuntimeStopReason) async {
+        switch self {
+        case .tmux(let model): await model.stop(reason)
+        case .herdr(let model): await model.stop(reason)
+        }
+    }
 }
 
 struct ActiveTerminalScreenEntry: Identifiable {
@@ -89,13 +172,15 @@ struct ActiveTerminalScreenEntry: Identifiable {
     let instanceID: UUID
     let runtimeAttemptKey: TerminalRuntimeAttemptKey
     let presentation: GhosttySurfaceScreenPresentation
-    let model: TmuxScreenModel
+    let runtime: TerminalRuntime
     let attachmentTransferServiceFactory: @Sendable () -> any GhosttyAttachmentTransferService
+    let terminalPreviewClientFactory: @Sendable () -> TerminalPreviewClient?
 
     init(
         session: ActiveTerminalSession,
-        model: TmuxScreenModel,
-        attachmentTransferServiceFactory: @escaping @Sendable () -> any GhosttyAttachmentTransferService
+        runtime: TerminalRuntime,
+        attachmentTransferServiceFactory: @escaping @Sendable () -> any GhosttyAttachmentTransferService,
+        terminalPreviewClientFactory: @escaping @Sendable () -> TerminalPreviewClient?
     ) {
         self.id = session.id
         self.instanceID = session.instanceID
@@ -104,19 +189,21 @@ struct ActiveTerminalScreenEntry: Identifiable {
             workspaceID: session.target.workspace.id,
             serverID: session.target.server.id,
             sessionName: session.target.workspace.sessionName,
+            serverName: session.target.server.displayName,
             terminalTheme: session.target.terminalSettings.theme,
             toolbarKeys: session.target.terminalSettings.toolbarKeys,
-            showKeyboardOnTerminalTap: session.target.terminalSettings.showKeyboardOnTerminalTap,
             loadingTitle: TerminalRuntimeStatusPresentation.projection(
                 for: session.runtimeState
             ).loadingTitle ?? TerminalRuntimeStatusPresentation.defaultLoadingTitle
         )
-        self.model = model
+        self.runtime = runtime
         self.attachmentTransferServiceFactory = attachmentTransferServiceFactory
+        self.terminalPreviewClientFactory = terminalPreviewClientFactory
     }
 }
 
-struct TmuxSessionDiscoveryState: Equatable {
+/// One backend's discovery on one server.
+struct SessionDiscoveryState: Equatable {
     enum Phase: Equatable {
         case idle
         case loading
@@ -124,21 +211,28 @@ struct TmuxSessionDiscoveryState: Equatable {
         case failed
     }
 
-    static let idle = TmuxSessionDiscoveryState(
+    static let idle = SessionDiscoveryState(
         phase: .idle,
-        lastSuccessfulSessionNames: nil,
+        lastSuccessfulSessions: nil,
         hostKeyChallenge: nil,
-        executableProblem: nil
+        problem: nil,
+        executablePath: nil
     )
 
     let phase: Phase
-    let lastSuccessfulSessionNames: [String]?
+    let lastSuccessfulSessions: [DiscoveredSession]?
     let hostKeyChallenge: SSHHostKeyTrustChallenge?
-    /// Why the last refresh failed, when it was the server's tmux itself.
-    let executableProblem: TmuxExecutableProblem?
+    /// Why the last refresh failed, when it was the backend's program on the server.
+    let problem: BackendProblem?
+    /// Where the last refresh found the backend's program, when it listed its sessions.
+    let executablePath: String?
+
+    var sessions: [DiscoveredSession] {
+        lastSuccessfulSessions ?? []
+    }
 
     var sessionNames: [String] {
-        lastSuccessfulSessionNames ?? []
+        sessions.map(\.name)
     }
 
     var isLoading: Bool {
@@ -148,77 +242,186 @@ struct TmuxSessionDiscoveryState: Equatable {
     func startingRefresh() -> Self {
         Self(
             phase: .loading,
-            lastSuccessfulSessionNames: lastSuccessfulSessionNames,
+            lastSuccessfulSessions: lastSuccessfulSessions,
             hostKeyChallenge: nil,
-            executableProblem: nil
+            problem: nil,
+            executablePath: nil
         )
     }
 
-    func finishingRefresh(with sessionNames: [String]) -> Self {
+    func finishingRefresh(with listing: SessionListing) -> Self {
         Self(
             phase: .loaded,
-            lastSuccessfulSessionNames: sessionNames,
+            lastSuccessfulSessions: listing.sessions,
             hostKeyChallenge: nil,
-            executableProblem: nil
+            problem: nil,
+            executablePath: listing.executablePath
         )
     }
 
     func failingRefresh(
         hostKeyChallenge: SSHHostKeyTrustChallenge? = nil,
-        executableProblem: TmuxExecutableProblem? = nil
+        problem: BackendProblem? = nil
     ) -> Self {
         Self(
             phase: .failed,
-            lastSuccessfulSessionNames: lastSuccessfulSessionNames,
+            lastSuccessfulSessions: lastSuccessfulSessions,
             hostKeyChallenge: hostKeyChallenge,
-            executableProblem: executableProblem
+            problem: problem,
+            executablePath: nil
         )
     }
 
     func cancellingRefresh() -> Self {
-        guard let lastSuccessfulSessionNames else { return .idle }
+        guard let lastSuccessfulSessions else { return .idle }
         return Self(
             phase: .loaded,
-            lastSuccessfulSessionNames: lastSuccessfulSessionNames,
+            lastSuccessfulSessions: lastSuccessfulSessions,
             hostKeyChallenge: nil,
-            executableProblem: nil
+            problem: nil,
+            executablePath: nil
         )
     }
 
+    /// A session that just opened exists and runs, whatever the last list said.
     func confirmingExistingSession(named sessionName: String) -> Self {
-        guard var lastSuccessfulSessionNames,
-              !lastSuccessfulSessionNames.contains(sessionName) else {
-            return self
+        guard var lastSuccessfulSessions else { return self }
+        let running = DiscoveredSession(name: sessionName, isRunning: true)
+        if let index = lastSuccessfulSessions.firstIndex(where: { $0.name == sessionName }) {
+            guard !lastSuccessfulSessions[index].isRunning else { return self }
+            lastSuccessfulSessions[index] = running
+        } else {
+            lastSuccessfulSessions.append(running)
         }
-        lastSuccessfulSessionNames.append(sessionName)
         return Self(
             phase: phase,
-            lastSuccessfulSessionNames: lastSuccessfulSessionNames,
+            lastSuccessfulSessions: lastSuccessfulSessions,
             hostKeyChallenge: hostKeyChallenge,
-            executableProblem: executableProblem
+            problem: problem,
+            executablePath: executablePath
         )
     }
 }
 
-enum TmuxSessionReconciliation {
-    /// Hides a saved tmux workspace once a successful discovery no longer lists
-    /// it. tmux discovery says nothing about other backends' sessions.
+/// Discovery on one server: one state per backend. Both run over the server's SSH connection, so a host
+/// key to review stops both.
+struct ServerSessionDiscovery: Equatable {
+    static let idle = ServerSessionDiscovery(tmux: .idle, herdr: .idle)
+
+    var tmux: SessionDiscoveryState
+    var herdr: SessionDiscoveryState
+
+    subscript(backend: SessionBackend) -> SessionDiscoveryState {
+        get {
+            switch backend {
+            case .tmux: tmux
+            case .herdr: herdr
+            }
+        }
+        set {
+            switch backend {
+            case .tmux: tmux = newValue
+            case .herdr: herdr = newValue
+            }
+        }
+    }
+
+    var hostKeyChallenge: SSHHostKeyTrustChallenge? {
+        tmux.hostKeyChallenge ?? herdr.hostKeyChallenge
+    }
+
+    /// Why the server's backend can't reach the session, as its newest list says: Herdr marks a session it
+    /// can't connect to (`connection_error`). Every row that offers a session, discovered or saved, reads
+    /// it here, so none offers one that can't open.
+    func unavailableReason(of locator: SessionLocator) -> String? {
+        self[locator.backend].sessions.first { $0.name == locator.name }?.unavailableReason
+    }
+
+    var isLoading: Bool {
+        tmux.isLoading || herdr.isLoading
+    }
+
+    var isIdle: Bool {
+        tmux.phase == .idle && herdr.phase == .idle
+    }
+
+    /// A backend whose sessions haven't been listed: discovery hasn't run for it, or a cancelled refresh ended
+    /// before its first result. A refresh cancelled between the two results leaves one backend listed and the
+    /// other idle.
+    var hasIdleBackend: Bool {
+        tmux.phase == .idle || herdr.phase == .idle
+    }
+
+    func mapping(_ transform: (SessionDiscoveryState) -> SessionDiscoveryState) -> Self {
+        Self(tmux: transform(tmux), herdr: transform(herdr))
+    }
+
+    var notices: ServerDiscoveryNotices {
+        if let hostKeyChallenge {
+            return ServerDiscoveryNotices(hostKey: hostKeyChallenge, checkFailed: false, backendProblems: [:])
+        }
+        let checkFailed = tmux.phase == .failed && herdr.phase == .failed
+            && tmux.problem == nil && herdr.problem == nil
+        var backendProblems: [SessionBackend: BackendProblem] = [:]
+        for backend in [SessionBackend.tmux, .herdr] where self[backend].phase == .failed {
+            backendProblems[backend] = self[backend].problem
+        }
+        return ServerDiscoveryNotices(
+            hostKey: nil,
+            checkFailed: checkFailed,
+            backendProblems: backendProblems
+        )
+    }
+}
+
+/// What a server's discovery has to say, each where it applies: a host key to review at the top of the
+/// server page, a server that couldn't be checked after its saved sessions, and a backend's own problem on
+/// that backend's saved sessions and where its path is set. A backend missing from a server where none of its
+/// sessions is saved shows nowhere on the server page: most servers have only one of the two.
+struct ServerDiscoveryNotices: Equatable {
+    static let none = ServerDiscoveryNotices(hostKey: nil, checkFailed: false, backendProblems: [:])
+
+    /// Nothing on the server can be checked until it's reviewed.
+    let hostKey: SSHHostKeyTrustChallenge?
+    /// Neither backend could be checked, for a reason that isn't either backend's: the server didn't answer,
+    /// signing in failed, or the connection dropped.
+    let checkFailed: Bool
+    let backendProblems: [SessionBackend: BackendProblem]
+
+    /// Nothing that can run was found for either backend, on Automatic or at the path set.
+    var isNeitherBackendInstalled: Bool {
+        backendProblems[.tmux]?.isNotFound == true && backendProblems[.herdr]?.isNotFound == true
+    }
+
+    /// No session on the server could be listed.
+    var isServerUnchecked: Bool {
+        hostKey != nil || checkFailed
+    }
+
+    /// Whether the server page shows a backend's problem: on that backend's saved sessions, or as one line when
+    /// neither backend is installed.
+    func showsBackendProblem(savedBackends: Set<SessionBackend>) -> Bool {
+        isNeitherBackendInstalled || backendProblems.keys.contains(where: savedBackends.contains)
+    }
+}
+
+enum SessionReconciliation {
+    /// Hides a saved session once its backend's discovery succeeds without listing it. Each backend's
+    /// discovery says nothing about the other's sessions.
     static func includesSavedWorkspace(
         _ workspace: SavedWorkspace,
-        discoveryStates: [SavedServer.ID: TmuxSessionDiscoveryState]
+        discoveries: [SavedServer.ID: ServerSessionDiscovery]
     ) -> Bool {
-        guard workspace.backend == .tmux,
-              let discoveredNames = discoveryStates[workspace.serverID]?
-            .lastSuccessfulSessionNames else {
+        guard let sessions = discoveries[workspace.serverID]?[workspace.backend].lastSuccessfulSessions else {
             return true
         }
-        return discoveredNames.contains(workspace.sessionName)
+        return sessions.contains { $0.name == workspace.sessionName }
     }
 }
 
 @MainActor
 final class RemuxRootModel: ObservableObject {
-    private struct TmuxSessionRefresh {
+    private struct SessionRefresh {
         let id: UUID
         let task: Task<Void, Never>
     }
@@ -280,6 +483,8 @@ final class RemuxRootModel: ObservableObject {
         var validation: TmuxConnectionDraftValidation
         var submissionIssue: SubmissionIssue?
         let mode: SetupMode
+        /// The draft as the setup began.
+        let initialDraft: TmuxConnectionDraft
 
         init(
             draft: TmuxConnectionDraft,
@@ -291,7 +496,11 @@ final class RemuxRootModel: ObservableObject {
             self.validation = validation
             self.submissionIssue = submissionIssue
             self.mode = mode
+            self.initialDraft = draft
         }
+
+        /// Whether closing the setup would throw away something entered since it began.
+        var hasChanges: Bool { draft != initialDraft }
     }
 
     enum State: Equatable {
@@ -301,15 +510,22 @@ final class RemuxRootModel: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var state: State = .loading
+    @Published private(set) var state: State = .loading {
+        didSet { reconcileRuntimeSelection() }
+    }
     @Published private(set) var connectionSetup: ConnectionSetupState?
     @Published private(set) var library: ConnectionLibrarySnapshot = .empty
     @Published private(set) var serverOrderSaveFailed = false
-    @Published private(set) var terminalSettings: TerminalSettings = .default
+    @Published private(set) var terminalSettings: TerminalSettings = .default {
+        didSet { Haptic.follow(terminalSettings) }
+    }
     @Published private(set) var terminalSettingsSaveFailed = false
     @Published private(set) var activeSessions: [ActiveTerminalSession] = []
     @Published private(set) var isSetupActionInProgress = false
-    @Published private(set) var tmuxSessionDiscoveryStates: [SavedServer.ID: TmuxSessionDiscoveryState] = [:]
+    @Published private(set) var sessionDiscoveries: [SavedServer.ID: ServerSessionDiscovery] = [:]
+
+    /// The notifications of every open Herdr session, shown one at a time over whatever is on screen.
+    let herdrNotifications = HerdrNotificationCenter()
 
     var setupSessionID: UUID? {
         currentSetupID
@@ -317,13 +533,16 @@ final class RemuxRootModel: ObservableObject {
 
     var activeTerminalScreenEntries: [ActiveTerminalScreenEntry] {
         activeSessions.map { session in
-            let model = terminalScreenModel(for: session)
-            let attachmentTarget = model.runtimeConnectionTarget
+            let runtime = terminalRuntime(for: session)
+            let serverTarget = runtime.target
             return ActiveTerminalScreenEntry(
                 session: session,
-                model: model,
-                attachmentTransferServiceFactory: { [dependencies, attachmentTarget] in
-                    dependencies.makeAttachmentTransferService(for: attachmentTarget)
+                runtime: runtime,
+                attachmentTransferServiceFactory: { [dependencies, serverTarget] in
+                    dependencies.makeAttachmentTransferService(for: serverTarget)
+                },
+                terminalPreviewClientFactory: { [dependencies, serverTarget] in
+                    dependencies.makeTerminalPreviewClient(for: serverTarget)
                 }
             )
         }
@@ -333,22 +552,32 @@ final class RemuxRootModel: ObservableObject {
     private let preparedTransportCoordinator: RemuxPreparedTransportCoordinator
     private let librarySSHPrewarmCoordinator: RemuxLibrarySSHPrewarmCoordinator
     private let terminalScreenModelFactory: TerminalScreenModelFactory
-    private var terminalScreenModels: [TerminalRuntimeAttemptKey: TmuxScreenModel] = [:]
+    private var terminalRuntimes: [TerminalRuntimeAttemptKey: TerminalRuntime] = [:]
     private var currentAppLifecyclePhase: GhosttyAppLifecyclePhase?
+    /// Set on going to the background, cleared by the connection check on return.
+    private var hasBeenInBackground = false
+    private let networkPathObserver: any RemuxNetworkPathObserving
     private var currentSetupID: UUID?
     private var activeSetupAction: SetupAction?
     private var editServerTrustSnapshot: EditServerTrustSnapshot?
-    private var tmuxSessionRefreshes: [SavedServer.ID: TmuxSessionRefresh] = [:]
+    private var sessionRefreshes: [SavedServer.ID: SessionRefresh] = [:]
     // Keep the user's order across library reloads, including reads started before a move.
     private var preferredServerOrder: [SavedServer.ID]?
     private var pendingServerOrder: [SavedServer.ID]?
     private var isSavingServerOrder = false
 
+    /// `makeNetworkPathObserver` gets what to run when the path changes and is usable; by default the device's.
     init(
         dependencies: RemuxAppDependencies,
-        terminalScreenModelFactory: TerminalScreenModelFactory? = nil
+        terminalScreenModelFactory: TerminalScreenModelFactory? = nil,
+        makeNetworkPathObserver: (
+            @escaping @Sendable () -> Void
+        ) -> any RemuxNetworkPathObserving = { RemuxNetworkPathObserver(onUsablePathChange: $0) }
     ) {
         self.dependencies = dependencies
+        self.networkPathObserver = makeNetworkPathObserver {
+            Task { await dependencies.checkSSHConnections(reason: "network") }
+        }
         self.preparedTransportCoordinator = RemuxPreparedTransportCoordinator { target in
             dependencies.makeTransport(for: target)
         }
@@ -364,14 +593,17 @@ final class RemuxRootModel: ObservableObject {
             }
         )
         self.terminalScreenModelFactory = terminalScreenModelFactory ?? Self.makeDefaultTerminalScreenModel
+        herdrNotifications.sessions = { [weak self] workspaceID in
+            self?.herdrNotificationState(of: workspaceID)
+        }
     }
 
     deinit {
         MainActor.assumeIsolated {
-            for refresh in tmuxSessionRefreshes.values {
+            for refresh in sessionRefreshes.values {
                 refresh.task.cancel()
             }
-            stopAllTerminalScreenModels()
+            stopAllTerminalRuntimes()
         }
     }
 
@@ -392,7 +624,7 @@ final class RemuxRootModel: ObservableObject {
             scheduleLibrarySSHPrewarm(snapshot: library)
             // Each launch check is registered before load returns, so a later
             // request for the same server joins it instead of repeating it.
-            refreshTmuxSessions()
+            refreshSessions()
         } catch {
             guard setupAllowsLibraryReload else { return }
             transitionToFailed(error)
@@ -476,15 +708,25 @@ final class RemuxRootModel: ObservableObject {
         currentSetupID = UUID()
         editServerTrustSnapshot = nil
         cancelLibrarySSHPrewarm()
+        let backend = lastUsedBackend(on: serverID)
         let workspace = SavedWorkspace(
             serverID: serverID,
-            sessionName: ""
+            backend: backend,
+            sessionName: backend.defaultSessionName
         )
         connectionSetup = ConnectionSetupState(
             draft: TmuxConnectionDraft(server: server, workspace: workspace),
             mode: .newWorkspace(serverID)
         )
         return true
+    }
+
+    /// A new session starts on the kind most recently opened on its server, else tmux.
+    private func lastUsedBackend(on serverID: SavedServer.ID) -> SessionBackend {
+        library.workspaces
+            .filter { $0.serverID == serverID }
+            .max { $0.lastOpenedAt < $1.lastOpenedAt }?
+            .backend ?? .tmux
     }
 
     func beginEditServer(serverID: SavedServer.ID) async {
@@ -633,22 +875,17 @@ final class RemuxRootModel: ObservableObject {
         guard !username.isEmpty else {
             throw SSHPublicKeyInstallDraftError.invalidUsername
         }
-        guard let inspection = try? SSHPrivateKeyInspector.inspect(draft.privateKeyPEM) else {
+        let privateKey = draft.privateKeyCredential
+        guard let inspection = try? privateKey.inspect() else {
             throw SSHPublicKeyInstallDraftError.invalidPrivateKey
         }
-        let passphrase = draft.privateKeyPassphrase.isEmpty
-            ? nil
-            : draft.privateKeyPassphrase
 
         return SSHPublicKeyInstallTarget(
             serverID: draft.serverID,
             host: host,
             port: port,
             username: username,
-            privateKey: SSHPrivateKeyCredential(
-                privateKeyPEM: inspection.normalizedPEM,
-                passphrase: passphrase
-            ),
+            privateKey: privateKey,
             publicKeyLine: inspection.publicKeyLine
         )
     }
@@ -832,7 +1069,7 @@ final class RemuxRootModel: ObservableObject {
             } catch {
                 guard isCurrentSetupAction(action) else { return nil }
                 connectionSetup = setupWithSubmissionIssue(
-                    .verificationFailed(Self.newServerVerificationMessage(for: error)),
+                    .verificationFailed(Self.newServerVerificationMessage(for: error, server: server)),
                     from: setup
                 )
                 return nil
@@ -865,7 +1102,7 @@ final class RemuxRootModel: ObservableObject {
             updateLibrary(try await dependencies.profileRepository.loadSnapshot())
             guard isCurrentSetupAction(action) else { return nil }
             finishSetupSession(action.setupID)
-            refreshTmuxSessions(for: server.id)
+            refreshSessions(for: server.id)
             scheduleLibrarySSHPrewarm(snapshot: library)
             return server.id
         } catch {
@@ -939,7 +1176,7 @@ final class RemuxRootModel: ObservableObject {
                     throw ConnectionProfileRepositoryError.missingServer(serverID)
                 }
 
-                invalidateTmuxSessionRefresh(for: serverID)
+                invalidateSessionRefresh(for: serverID)
                 // However this save ends, check the server's sessions again
                 // against the profile it leaves saved. A check started during
                 // the save would carry the old profile and be dropped as stale.
@@ -949,9 +1186,9 @@ final class RemuxRootModel: ObservableObject {
                 // there leaves the app failed, and the next launch checks again.
                 var libraryMatchesSavedServer = true
                 defer {
-                    invalidateTmuxSessionRefresh(for: serverID)
+                    invalidateSessionRefresh(for: serverID)
                     if libraryMatchesSavedServer {
-                        refreshTmuxSessions(for: serverID)
+                        refreshSessions(for: serverID)
                     }
                 }
                 let server = submission.savedServer(identityID: updatedIdentityCredential.identity.id)
@@ -1008,7 +1245,7 @@ final class RemuxRootModel: ObservableObject {
                     sshAuth: updatedSSHAuth,
                     in: &activeSessions
                 )
-                refreshDisconnectedTerminalScreenModels(serverID: server.id)
+                refreshDisconnectedTerminalRuntimes(serverID: server.id)
 
                 guard let reconnectWorkspaceID else {
                     finishSetupSession(action.setupID)
@@ -1148,7 +1385,8 @@ final class RemuxRootModel: ObservableObject {
                 activate(
                     server: server,
                     workspace: submission.workspace,
-                    sshAuth: sshAuth
+                    sshAuth: sshAuth,
+                    opening: .create
                 )
             } catch {
                 transitionToFailed(error)
@@ -1213,24 +1451,6 @@ final class RemuxRootModel: ObservableObject {
         return updated
     }
 
-    /// Uses an existing terminal immediately; cold launches reopen the last
-    /// saved workspace without waiting for the SSH connection to become ready.
-    func resumeWorkspaceForVoiceEntry(preferredWorkspaceID: SavedWorkspace.ID? = nil) async -> Bool {
-        guard connectionSetup == nil else { return false }
-        if case .terminal(let id) = state,
-           activeSessions.contains(where: { $0.id == id }) {
-            return true
-        }
-        if let session = activeSessions.first(where: { $0.id == preferredWorkspaceID })
-            ?? activeSessions.first {
-            showActiveSession(session.id)
-            return true
-        }
-        guard state == .library, let (_, workspace) = library.latestProfile else { return false }
-        await connect(to: workspace.id)
-        return state == .terminal(workspace.id)
-    }
-
     @MainActor
     private final class PaneLinkResolution {
         var result: TmuxResolvedPaneTarget?
@@ -1247,24 +1467,24 @@ final class RemuxRootModel: ObservableObject {
         guard matches.count == 1 else { throw RemuxTerminalDeepLink.OpenError.ambiguousServer }
 
         if let active = activeSessions.first(where: {
-            $0.target.server.id == server.id && $0.target.workspace.sessionName == link.sessionName
+            $0.target.workspace.backend == .tmux && $0.target.server.id == server.id && $0.target.workspace.sessionName == link.sessionName
         }) {
             showActiveSession(active.id)
         } else {
             // Links open an existing tmux session; a stale link must not create one.
-            await refreshTmuxSessionsAndWait(for: server.id)
+            await refreshSessionsAndWait(for: server.id)
             try Task.checkCancellation()
-            let discovery = tmuxSessionDiscoveryState(for: server.id)
+            let discovery = sessionDiscovery(for: server.id).tmux
             guard discovery.phase == .loaded else { throw RemuxTerminalDeepLink.OpenError.connection }
             guard discovery.sessionNames.contains(link.sessionName) else { throw RemuxTerminalDeepLink.OpenError.missingSession }
-            await connectToDiscoveredSession(named: link.sessionName, on: server.id)
+            await connectToDiscoveredSession(SessionLocator(backend: .tmux, name: link.sessionName), on: server.id)
         }
         try Task.checkCancellation()
         guard case .terminal(let workspaceID) = state,
               let active = activeSessions.first(where: { $0.id == workspaceID }),
               active.target.server.id == server.id,
               active.target.workspace.sessionName == link.sessionName else { throw RemuxTerminalDeepLink.OpenError.connection }
-        let screen = terminalScreenModel(for: active)
+        guard case .tmux(let screen) = terminalRuntime(for: active) else { throw RemuxTerminalDeepLink.OpenError.connection }
         screen.terminalScreenAdapter.prepareForExternalNavigation()
         let resolution = PaneLinkResolution()
         var requested = false
@@ -1326,16 +1546,15 @@ final class RemuxRootModel: ObservableObject {
         await connect(server: server, workspace: workspace)
     }
 
-    /// Opens a session found by discovery, which lists tmux sessions.
+    /// Opens a session that discovery found on a server, through its saved session if there is one.
     func connectToDiscoveredSession(
-        named sessionName: String,
+        _ locator: SessionLocator,
         on serverID: SavedServer.ID
     ) async {
-        guard !sessionName.isEmpty,
+        guard !locator.name.isEmpty,
               let server = library.server(id: serverID) else {
             return
         }
-        let locator = SessionLocator(backend: .tmux, name: sessionName)
         let workspace = library.workspaces(for: serverID).first {
             $0.locator == locator
         } ?? SavedWorkspace(serverID: serverID, backend: locator.backend, sessionName: locator.name)
@@ -1353,11 +1572,23 @@ final class RemuxRootModel: ObservableObject {
             event: "model.connect.begin",
             fields: ["workspaceID": workspaceID.uuidString]
         )
-        cancelTmuxSessionRefreshForInteractiveConnection(serverID: server.id)
+        switch workspace.backend {
+        case .tmux:
+            cancelSessionRefreshForInteractiveConnection(serverID: server.id)
+        case .herdr:
+            // The bridge shares the server's pooled SSH connection with a running discovery, so the
+            // discovery keeps running.
+            break
+        }
 
         let sshAuth: ResolvedSSHAuth
         do {
             sshAuth = try await resolveSSHAuth(for: server)
+        } catch SSHAuthResolverError.missingCredential {
+            // Without its saved key the server needs another one, which Edit Server takes.
+            let savedWorkspaceID = library.workspace(id: workspaceID) == nil ? nil : workspaceID
+            await beginEditServer(serverID: server.id, reconnectWorkspaceID: savedWorkspaceID)
+            return
         } catch {
             GhosttyRuntimeTrace.flowEnd(
                 flow,
@@ -1404,60 +1635,68 @@ final class RemuxRootModel: ObservableObject {
         }
     }
 
-    func tmuxSessionDiscoveryState(
+    func sessionDiscovery(
         for serverID: SavedServer.ID?
-    ) -> TmuxSessionDiscoveryState {
+    ) -> ServerSessionDiscovery {
         guard let serverID else { return .idle }
-        return tmuxSessionDiscoveryStates[serverID] ?? .idle
+        return sessionDiscoveries[serverID] ?? .idle
     }
 
-    func refreshTmuxSessions() {
+    func discoveryNotices(for serverID: SavedServer.ID) -> ServerDiscoveryNotices {
+        guard library.server(id: serverID) != nil else { return .none }
+        return sessionDiscovery(for: serverID).notices
+    }
+
+    func refreshSessions() {
         for server in library.servers {
-            refreshTmuxSessions(for: server.id)
+            refreshSessions(for: server.id)
         }
     }
 
     /// Coalesces launch and explicit refresh requests for one server. A
     /// completed result must still match the server profile it started with;
     /// editing or deleting that server makes the result stale.
-    func refreshTmuxSessions(for serverID: SavedServer.ID) {
-        guard tmuxSessionRefreshes[serverID] == nil,
+    func refreshSessions(for serverID: SavedServer.ID) {
+        guard sessionRefreshes[serverID] == nil,
               let server = library.server(id: serverID) else {
             return
         }
 
         let refreshID = UUID()
-        tmuxSessionDiscoveryStates[serverID] = tmuxSessionDiscoveryState(for: serverID)
-            .startingRefresh()
+        sessionDiscoveries[serverID] = sessionDiscovery(for: serverID)
+            .mapping { $0.startingRefresh() }
         let task = Task(priority: .utility) { [weak self] in
             guard let self else { return }
-            await self.performTmuxSessionRefresh(
+            await self.performSessionRefresh(
                 for: server,
                 refreshID: refreshID
             )
         }
-        tmuxSessionRefreshes[serverID] = TmuxSessionRefresh(id: refreshID, task: task)
+        sessionRefreshes[serverID] = SessionRefresh(id: refreshID, task: task)
     }
 
-    func refreshTmuxSessionsAndWait(for serverID: SavedServer.ID) async {
-        refreshTmuxSessions(for: serverID)
-        guard let refresh = tmuxSessionRefreshes[serverID] else { return }
+    func refreshSessionsAndWait(for serverID: SavedServer.ID) async {
+        refreshSessions(for: serverID)
+        guard let refresh = sessionRefreshes[serverID] else { return }
         await refresh.task.value
     }
 
-    func trustTmuxSessionDiscoveryHostKey(_ challenge: SSHHostKeyTrustChallenge) {
+    func trustSessionDiscoveryHostKey(_ challenge: SSHHostKeyTrustChallenge) {
         guard library.server(id: challenge.serverID) != nil,
-              tmuxSessionDiscoveryState(for: challenge.serverID).hostKeyChallenge == challenge else {
+              sessionDiscovery(for: challenge.serverID).hostKeyChallenge == challenge else {
             return
         }
 
         do {
             try dependencies.trustedHostStore.trustHostKey(challenge)
-            refreshTmuxSessions(for: challenge.serverID)
+            // A check still running began before the key was trusted. Its
+            // answers are stale, and it would keep a new check from starting.
+            sessionRefreshes.removeValue(forKey: challenge.serverID)?.task.cancel()
+            refreshSessions(for: challenge.serverID)
         } catch {
-            tmuxSessionDiscoveryStates[challenge.serverID] = tmuxSessionDiscoveryState(
+            sessionDiscoveries[challenge.serverID] = sessionDiscovery(
                 for: challenge.serverID
-            ).failingRefresh()
+            ).mapping { $0.failingRefresh() }
         }
     }
 
@@ -1518,6 +1757,26 @@ final class RemuxRootModel: ObservableObject {
             forServerID: currentSession.target.server.id,
             excludingWorkspaceID: id
         )
+        // A Herdr model opens the new connection itself, and its panes keep the last frame meanwhile.
+        // One made before its server was edited is replaced, as a tmux one is, to take the new profile.
+        if case .herdr(let model)? = terminalRuntimes[TerminalRuntimeAttemptKey(session: currentSession)],
+           Self.opensTheSameHerdrBridge(model.target, currentSession.target),
+           model.reconnect() {
+            var session = currentSession
+            session.reconnectRuntime(source: source)
+            RemuxActiveSessionCollection.replaceRuntime(with: session, in: &activeSessions)
+            state = .terminal(id)
+            GhosttyRuntimeTrace.flowEvent(
+                sessionReconnectFlowID(id),
+                event: "model.reconnect.restarted",
+                fields: [
+                    "instanceID": session.instanceID.uuidString,
+                    "source": source.traceLabel,
+                    "workspaceID": id.uuidString,
+                ]
+            )
+            return
+        }
         guard let session = RemuxActiveSessionCollection.runtimeReplacementSession(
             workspaceID: id,
             source: source,
@@ -1526,8 +1785,8 @@ final class RemuxRootModel: ObservableObject {
             state = .library
             return
         }
-        prepareTransport(for: session.target, reason: .reconnect)
-        replaceTerminalScreenModel(for: session)
+        prepareTmuxTransport(for: session.target, reason: .reconnect)
+        replaceTerminalRuntime(for: session)
         RemuxActiveSessionCollection.replaceRuntime(with: session, in: &activeSessions)
         state = .terminal(id)
         applyCurrentAppLifecyclePhase(to: session)
@@ -1540,6 +1799,170 @@ final class RemuxRootModel: ObservableObject {
                 "workspaceID": id.uuidString,
             ]
         )
+    }
+
+    /// A tapped notification banner opens its session, at its pane when it names one, as Herdr's client
+    /// goes to a notification's pane on its machine. The banner goes either way.
+    func openHerdrNotification(_ banner: HerdrNotificationPolicy.Banner) {
+        herdrNotifications.dismiss(banner.id)
+        openHerdrSession(banner.origin.workspaceID, atPane: banner.notification.paneID, bootID: banner.origin.bootID)
+    }
+
+    /// Shows an open Herdr session, at `paneID` when given.
+    func openHerdrSession(_ workspaceID: SavedWorkspace.ID, atPane paneID: String?, bootID: String?) {
+        openHerdrSession(workspaceID, to: paneID.map { .place(.pane($0)) }, bootID: bootID)
+    }
+
+    /// Shows an open Herdr session, taken to `destination` when given: the session goes there once it is on
+    /// screen, if what it names is still there on the server boot `bootID` names. The session on screen goes
+    /// there at once.
+    private func openHerdrSession(_ workspaceID: SavedWorkspace.ID, to destination: HerdrDestination?, bootID: String?) {
+        guard RemuxActiveSessionCollection.containsWorkspace(workspaceID, in: activeSessions) else { return }
+        if let destination {
+            herdrModel(of: workspaceID)?.ask(.go(destination), bootID: bootID)
+        }
+        showActiveSession(workspaceID)
+    }
+
+    /// The workspaces and tabs of an open Herdr session, for the Sessions sheet.
+    func herdrPlaces(of workspaceID: SavedWorkspace.ID) -> HerdrSessionPlaces? {
+        herdrModel(of: workspaceID)?.places
+    }
+
+    /// A Herdr workspace picked in the Sessions sheet, as Herdr's client opens a machine at a workspace.
+    /// `bootID` is the server boot the sheet listed it from.
+    func openHerdrWorkspace(_ herdrWorkspaceID: String, bootID: String, in workspaceID: SavedWorkspace.ID) {
+        openHerdrSession(workspaceID, to: .place(.workspace(herdrWorkspaceID)), bootID: bootID)
+    }
+
+    /// New Workspace under a session in the Sessions sheet, beside the workspace this phone has there. A
+    /// session not on screen is shown, and the workspace made as part of its show.
+    func createHerdrWorkspace(in workspaceID: SavedWorkspace.ID) {
+        guard let outline = herdrModel(of: workspaceID)?.places.outline else { return }
+        openHerdrSession(
+            workspaceID,
+            to: .creation(.workspace(source: outline.focusedWorkspaceID)),
+            bootID: outline.bootID
+        )
+    }
+
+    /// What closing a workspace from its row in the Sessions sheet asks: always, as Herdr's client asks. Only
+    /// the session on screen offers it, since Herdr refuses commands from a hidden session.
+    func herdrWorkspaceCloseConfirmation(
+        _ herdrWorkspaceID: String,
+        in workspaceID: SavedWorkspace.ID
+    ) -> HerdrCloseConfirmation? {
+        herdrModelOnScreen(workspaceID)?.places.outline?.closeConfirmation(ofWorkspace: herdrWorkspaceID)
+    }
+
+    /// The close the user agreed to, checked as any close is when it goes.
+    func closeHerdrWorkspace(confirmed confirmation: HerdrCloseConfirmation, in workspaceID: SavedWorkspace.ID) {
+        herdrModelOnScreen(workspaceID)?.ask(confirmation.request, bootID: confirmation.bootID)
+    }
+
+    /// What renaming a workspace from its row starts with; only the session on screen offers it.
+    func herdrWorkspaceRenameField(_ herdrWorkspaceID: String, in workspaceID: SavedWorkspace.ID) -> TerminalRenameField? {
+        herdrModelOnScreen(workspaceID)?.renameField(for: .workspace(herdrWorkspaceID))
+    }
+
+    /// A workspace renamed from its row, which the Sessions sheet listed from server boot `bootID`.
+    func renameHerdrWorkspace(
+        _ herdrWorkspaceID: String,
+        to name: String,
+        bootID: String,
+        in workspaceID: SavedWorkspace.ID
+    ) {
+        herdrModelOnScreen(workspaceID)?.ask(.rename(.workspace(herdrWorkspaceID), name: name), bootID: bootID)
+    }
+
+    private func herdrModelOnScreen(_ workspaceID: SavedWorkspace.ID) -> HerdrScreenModel? {
+        guard state == .terminal(workspaceID) else { return nil }
+        return herdrModel(of: workspaceID)
+    }
+
+    /// The current session's existing notice publisher, observed by the sheet that issues its commands.
+    func herdrScreen(of workspaceID: SavedWorkspace.ID) -> HerdrTerminalScreenAdapter? {
+        herdrModelOnScreen(workspaceID)?.terminalScreenAdapter
+    }
+
+    /// An open Herdr session's agents.
+    func herdrAgents(of workspaceID: SavedWorkspace.ID) -> HerdrAgentPresentation? {
+        herdrModel(of: workspaceID)?.agents
+    }
+
+    /// What the terminal's Home button says of the open Herdr sessions' agents: blocked while one that isn't on
+    /// screen needs the user, else done while one has finished, else nothing. A session that isn't connected
+    /// counts by its agents' last known states, as the agents' list shows them.
+    var waitingAgentStatus: TerminalAgentStatus? {
+        activeSessions.lazy
+            .compactMap { session -> TerminalAgentStatus? in
+                guard let model = self.herdrModel(of: session.id) else { return nil }
+                let tabOnScreen = model.notificationState.flatMap { $0.isShown ? $0.focusedTabID : nil }
+                return model.agents.waitingStatus(tabOnScreen: tabOnScreen)
+            }
+            .max()
+    }
+
+    private func herdrModel(of workspaceID: SavedWorkspace.ID) -> HerdrScreenModel? {
+        guard let session = RemuxActiveSessionCollection.session(workspaceID, in: activeSessions),
+              case .herdr(let model)? = terminalRuntimes[TerminalRuntimeAttemptKey(session: session)]
+        else { return nil }
+        return model
+    }
+
+    private func herdrNotificationState(of workspaceID: SavedWorkspace.ID) -> HerdrNotificationSessionState? {
+        herdrModel(of: workspaceID)?.notificationState
+    }
+
+    /// Only the session's current model speaks for it; a replaced one's late events are dropped.
+    private func handleHerdrNotification(
+        _ event: HerdrScreenModel.NotificationEvent,
+        from key: TerminalRuntimeAttemptKey
+    ) {
+        guard terminalRuntimes[key] != nil,
+              let session = RemuxActiveSessionCollection.session(key.workspaceID, in: activeSessions)
+        else { return }
+        switch event {
+        case .received(let notification, let bootID, let place):
+            herdrNotifications.receive(notification, from: HerdrNotificationPolicy.Origin(
+                workspaceID: key.workspaceID,
+                sessionName: session.target.workspace.sessionName,
+                serverName: session.target.server.displayName,
+                bootID: bootID,
+                place: place
+            ))
+        case .serverRestarted:
+            herdrNotifications.retire(key.workspaceID)
+        case .bell:
+            herdrNotifications.ringBell()
+        }
+    }
+
+    /// Whether two targets reach the same Herdr session the same way. Terminal settings don't count:
+    /// a running model takes them live.
+    private static func opensTheSameHerdrBridge(_ lhs: SessionTarget, _ rhs: SessionTarget) -> Bool {
+        HerdrSessionAddress(lhs) == HerdrSessionAddress(rhs)
+            && lhs.workspace.backend == rhs.workspace.backend
+            && lhs.sshAuth.authFingerprint == rhs.sshAuth.authFingerprint
+    }
+
+    /// A Herdr model's target is fixed when it's made, so the model asks here before each reconnect it
+    /// starts by itself. Only the session's current model may reconnect, and only while the saved target
+    /// reaches the same Herdr session the same way. When the saved target differs, the root replaces the
+    /// model with one for the saved target, which takes over its recovery, and says false.
+    private func herdrRuntimeMayReconnectByItself(
+        _ model: HerdrScreenModel,
+        _ key: TerminalRuntimeAttemptKey
+    ) -> Bool {
+        guard case .herdr(let current)? = terminalRuntimes[key], current === model,
+              var session = RemuxActiveSessionCollection.session(key.workspaceID, in: activeSessions)
+        else { return false }
+        guard !Self.opensTheSameHerdrBridge(model.target, session.target) else { return true }
+        session.replaceRuntime(source: .transportLoss)
+        replaceTerminalRuntime(for: session, continuingHerdrRecovery: true)
+        RemuxActiveSessionCollection.replaceRuntime(with: session, in: &activeSessions)
+        applyCurrentAppLifecyclePhase(to: session)
+        return false
     }
 
     func trustHostKeyAndReconnect(_ id: SavedWorkspace.ID) {
@@ -1574,14 +1997,25 @@ final class RemuxRootModel: ObservableObject {
                 update.workspaceID,
                 in: activeSessions
             ) {
-                claimActiveTmuxViewportIfSelectedAndActive(for: session)
-                let serverID = session.target.server.id
-                let discoveryState = tmuxSessionDiscoveryState(for: serverID)
-                tmuxSessionDiscoveryStates[serverID] = discoveryState
-                    .confirmingExistingSession(named: session.target.workspace.sessionName)
-                if discoveryState.phase == .idle || discoveryState.phase == .failed {
-                    refreshTmuxSessions(for: serverID)
+                // Only a tmux session has a viewport to claim.
+                if case .tmux(let model)? = terminalRuntimes[TerminalRuntimeAttemptKey(session: session)] {
+                    claimActiveTmuxViewportIfSelectedAndActive(model, for: session)
                 }
+                let serverID = session.target.server.id
+                let backend = session.target.workspace.backend
+                var discovery = sessionDiscovery(for: serverID)
+                let previousPhase = discovery[backend].phase
+                discovery[backend] = discovery[backend]
+                    .confirmingExistingSession(named: session.target.workspace.sessionName)
+                sessionDiscoveries[serverID] = discovery
+                if previousPhase == .failed || discovery.hasIdleBackend {
+                    refreshSessions(for: serverID)
+                }
+            }
+        case .applied(.disconnected(let reason)) where reason.kind == .sessionEnded:
+            // The server's list no longer has it.
+            if let session = RemuxActiveSessionCollection.session(update.workspaceID, in: activeSessions) {
+                refreshSessions(for: session.target.server.id)
             }
         case .missingSession, .staleInstance, .applied,
              .automaticReconnectStarted, .automaticReconnectSkipped:
@@ -1596,11 +2030,26 @@ final class RemuxRootModel: ObservableObject {
     func handleAppLifecyclePhase(_ phase: GhosttyAppLifecyclePhase) {
         currentAppLifecyclePhase = phase
         if phase == .background {
-            cancelAllTmuxSessionRefreshes()
+            hasBeenInBackground = true
+            cancelAllSessionRefreshes()
         }
-        let models = Array(terminalScreenModels.values)
-        for model in models {
-            model.handleAppLifecyclePhase(phase)
+        // A connection can die silently while the app is suspended (the network changed, a router dropped it), and
+        // a tmux session would otherwise find out only when TCP gives up, minutes later. Offline, the check waits
+        // for the network to come back (the path observer runs it then).
+        if phase == .active, hasBeenInBackground, networkPathObserver.isUsable {
+            hasBeenInBackground = false
+            let dependencies = dependencies
+            Task { await dependencies.checkSSHConnections(reason: "foreground") }
+        }
+        // Going to the background cancels discovery, leaving a server's first check undone; it resumes on return.
+        if phase == .active {
+            for server in library.servers where sessionDiscovery(for: server.id).hasIdleBackend {
+                refreshSessions(for: server.id)
+            }
+        }
+        let runtimes = Array(terminalRuntimes.values)
+        for runtime in runtimes {
+            runtime.handleAppLifecyclePhase(phase)
         }
 
         guard phase == .active,
@@ -1609,23 +2058,21 @@ final class RemuxRootModel: ObservableObject {
               let session = RemuxActiveSessionCollection.session(
                   selectedID,
                   in: activeSessions
-              )
+              ),
+              case .tmux(let model)? = terminalRuntimes[TerminalRuntimeAttemptKey(session: session)]
         else { return }
-        terminalScreenModels[TerminalRuntimeAttemptKey(session: session)]?
-            .terminalScreenAdapter
-            .reclaimActiveTmuxViewport()
+        model.terminalScreenAdapter.reclaimActiveTmuxViewport()
     }
 
     private func claimActiveTmuxViewportIfSelectedAndActive(
+        _ model: TmuxScreenModel,
         for session: ActiveTerminalSession
     ) {
         guard currentAppLifecyclePhase == .active,
               connectionSetup == nil,
               state == .terminal(session.id)
         else { return }
-        terminalScreenModels[TerminalRuntimeAttemptKey(session: session)]?
-            .terminalScreenAdapter
-            .claimActiveTmuxViewportIfNeeded()
+        model.terminalScreenAdapter.claimActiveTmuxViewportIfNeeded()
     }
 
     func disconnectActiveSession(_ id: SavedWorkspace.ID) {
@@ -1634,7 +2081,7 @@ final class RemuxRootModel: ObservableObject {
         let displayedIndex = RemuxActiveSessionCollection.sortedForDisplay(activeSessions)
             .firstIndex { $0.id == id }
         closePreparedTransport(for: id)
-        stopTerminalScreenModels(workspaceID: id)
+        stopTerminalRuntimes(workspaceID: id)
         RemuxActiveSessionCollection.removeWorkspace(id, from: &activeSessions)
 
         guard case .terminal(let selectedID) = state, selectedID == id else {
@@ -1654,7 +2101,7 @@ final class RemuxRootModel: ObservableObject {
     func deleteServer(_ id: SavedServer.ID) async {
         do {
             let deletedServer = library.server(id: id)
-            invalidateTmuxSessionRefresh(for: id)
+            invalidateSessionRefresh(for: id)
             try await dependencies.profileRepository.deleteServer(id: id)
             try dependencies.trustedHostStore.deleteIdentity(for: id)
             var snapshot = try await dependencies.profileRepository.loadSnapshot()
@@ -1670,7 +2117,7 @@ final class RemuxRootModel: ObservableObject {
             }
             closePreparedTransports(forServerID: id)
             dependencies.closeIdleSSHConnections(forServerID: id)
-            stopTerminalScreenModels(serverID: id)
+            stopTerminalRuntimes(serverID: id)
             RemuxActiveSessionCollection.removeServer(id, from: &activeSessions)
             updateLibrary(snapshot)
             state = .library
@@ -1684,7 +2131,7 @@ final class RemuxRootModel: ObservableObject {
         do {
             try await dependencies.profileRepository.deleteWorkspace(id: id)
             closePreparedTransport(for: id)
-            stopTerminalScreenModels(workspaceID: id)
+            stopTerminalRuntimes(workspaceID: id)
             RemuxActiveSessionCollection.removeWorkspace(id, from: &activeSessions)
             updateLibrary(try await dependencies.profileRepository.loadSnapshot())
             state = .library
@@ -1728,34 +2175,38 @@ final class RemuxRootModel: ObservableObject {
 
         for session in activeSessions {
             let key = TerminalRuntimeAttemptKey(session: session)
-            guard let model = terminalScreenModels[key] else { continue }
+            guard let runtime = terminalRuntimes[key] else { continue }
             do {
-                try model.applyTerminalSettings(settings)
+                try runtime.applyTerminalSettings(settings)
             } catch {
                 NSLog("Remux terminal settings apply failed: %@", String(describing: error))
             }
         }
     }
 
-    private func refreshDisconnectedTerminalScreenModels(serverID: SavedServer.ID) {
+    /// A runtime's target is fixed when it's made, so a disconnected one is replaced to take the
+    /// server's new profile; a connected one keeps its attachment, and its next reconnect opens the
+    /// server as saved. A Herdr model between its own retries counts as disconnected, and its
+    /// replacement takes over the recovery.
+    private func refreshDisconnectedTerminalRuntimes(serverID: SavedServer.ID) {
         for session in activeSessions where session.target.server.id == serverID {
             let key = TerminalRuntimeAttemptKey(session: session)
-            guard terminalScreenModels[key]?.isDisconnected == true else { continue }
-            replaceTerminalScreenModel(for: session)
+            guard terminalRuntimes[key]?.isDisconnected == true else { continue }
+            replaceTerminalRuntime(for: session, continuingHerdrRecovery: true)
             applyCurrentAppLifecyclePhase(to: session)
         }
     }
 
-    func terminalScreenModel(for session: ActiveTerminalSession) -> TmuxScreenModel {
+    func terminalRuntime(for session: ActiveTerminalSession) -> TerminalRuntime {
         let key = TerminalRuntimeAttemptKey(session: session)
-        guard let model = terminalScreenModels[key] else {
-            preconditionFailure("Missing terminal screen model for active runtime attempt")
+        guard let runtime = terminalRuntimes[key] else {
+            preconditionFailure("Missing terminal runtime for active runtime attempt")
         }
-        return model
+        return runtime
     }
 
-    func hasTerminalScreenModel(for session: ActiveTerminalSession) -> Bool {
-        terminalScreenModels[TerminalRuntimeAttemptKey(session: session)] != nil
+    func hasTerminalRuntime(for session: ActiveTerminalSession) -> Bool {
+        terminalRuntimes[TerminalRuntimeAttemptKey(session: session)] != nil
     }
 
     private func closePreparedTransport(for workspaceID: SavedWorkspace.ID) {
@@ -1779,7 +2230,8 @@ final class RemuxRootModel: ObservableObject {
     private func activate(
         server: SavedServer,
         workspace: SavedWorkspace,
-        sshAuth: ResolvedSSHAuth
+        sshAuth: ResolvedSSHAuth,
+        opening: SessionOpening = .attach
     ) {
         let flow = sessionOpenFlowID(workspace.id)
         GhosttyRuntimeTrace.flowEvent(
@@ -1793,10 +2245,11 @@ final class RemuxRootModel: ObservableObject {
         )
         cancelLibrarySSHPrewarm()
         closePreparedTransports(forServerID: server.id, excludingWorkspaceID: workspace.id)
-        let target = target(server: server, workspace: workspace, sshAuth: sshAuth)
+        var target = target(server: server, workspace: workspace, sshAuth: sshAuth)
+        target.opening = opening
         let activeSession = ActiveTerminalSession(target: target)
-        prepareTransport(for: target, reason: .activation)
-        replaceTerminalScreenModel(for: activeSession)
+        prepareTmuxTransport(for: target, reason: .activation)
+        replaceTerminalRuntime(for: activeSession)
         RemuxActiveSessionCollection.upsertActivatedSession(
             activeSession,
             in: &activeSessions
@@ -1848,22 +2301,31 @@ final class RemuxRootModel: ObservableObject {
         }
     }
 
-    private static func newServerVerificationMessage(for error: any Error) -> String {
+    /// What Add Server says when the new server's check fails. A failure whose cause Remux knows says what the
+    /// session's panel says.
+    private static func newServerVerificationMessage(for error: any Error, server: SavedServer) -> String {
+        let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(error)
+        if let causeMessage = reason.causeMessage(serverName: server.displayName) {
+            return causeMessage
+        }
         if let tailscaleCheckError = error as? TailscaleSSHCheckError {
             return tailscaleCheckError.localizedDescription
         }
+        if let deviceKeyError = error as? SecureEnclaveSSHError {
+            return deviceKeyError.localizedDescription
+        }
 
-        let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure(error)
         switch reason.kind {
         case .serverUnreachable:
-            return "Remux could not reach the server. Check the address, port, network, or VPN."
+            return "Remux couldn't reach the server. Check the address, port, network, or VPN."
         case .authentication:
             return "The server rejected these credentials. Check the user and authentication details."
-        case .tmuxUnavailable:
+        case .backendUnavailable:
             return reason.message
         case .hostKey:
-            return "Remux could not verify the SSH host key."
-        case .transportIO, .profile, .remoteExit, .runtime, .userClosed, .unknown:
+            return "Remux couldn't verify the SSH host key."
+        case .verificationExpired, .sessionEnded, .transportIO, .profile, .invalidSettings, .remoteExit, .runtime,
+             .userClosed, .unknown:
             return error.localizedDescription
         }
     }
@@ -1888,7 +2350,7 @@ final class RemuxRootModel: ObservableObject {
             )
 
         case .privateKey(let credential):
-            let inspection = try SSHPrivateKeyInspector.inspect(credential.privateKeyPEM)
+            let inspection = try credential.inspect()
             let identity = SSHIdentity(
                 name: draft.displayName,
                 authenticationKind: .privateKey,
@@ -1928,7 +2390,7 @@ final class RemuxRootModel: ObservableObject {
             )
 
         case .privateKey(let credential):
-            let inspection = try SSHPrivateKeyInspector.inspect(credential.privateKeyPEM)
+            let inspection = try credential.inspect()
             let identity = SSHIdentity(
                 id: existingIdentity.id,
                 name: draft.displayName,
@@ -1958,7 +2420,7 @@ final class RemuxRootModel: ObservableObject {
         if let error = error as? SSHPrivateKeyInspectionError {
             validation.privateKey = error.localizedDescription
         } else {
-            validation.privateKey = "Private key could not be read."
+            validation.privateKey = "Private key couldn't be read."
         }
         return validation
     }
@@ -1975,7 +2437,9 @@ final class RemuxRootModel: ObservableObject {
         guard let credential = try await dependencies.credentialStore.loadCredential(
             identityID: identity.id
         ) else {
-            throw SSHAuthResolverError.missingCredential(identity.id)
+            // The saved key isn't on this device, as a key made on another one isn't: the form opens without
+            // it, to add one.
+            return (identity, nil)
         }
         guard identity.authenticationKind == credential.authenticationKind else {
             throw SSHAuthResolverError.credentialKindMismatch(
@@ -2062,88 +2526,135 @@ final class RemuxRootModel: ObservableObject {
         )
     }
 
-    private func performTmuxSessionRefresh(
+    /// Lists both backends' sessions over the server's SSH connection, each applied as it arrives, so a
+    /// slow or missing backend doesn't hold back the other.
+    private func performSessionRefresh(
         for server: SavedServer,
         refreshID: UUID
     ) async {
-        defer { finishTmuxSessionRefresh(for: server.id, refreshID: refreshID) }
+        defer { finishSessionRefresh(for: server.id, refreshID: refreshID) }
 
+        let sshAuth: ResolvedSSHAuth
         do {
-            let sshAuth = try await resolveSSHAuth(for: server)
-            guard isCurrentTmuxSessionRefresh(server, refreshID: refreshID) else { return }
-            let discoveryTarget = target(
-                server: server,
-                workspace: SavedWorkspace(serverID: server.id, sessionName: ""),
-                sshAuth: sshAuth
-            )
-            let names = try await dependencies.discoverTmuxSessions(for: discoveryTarget)
-            guard isCurrentTmuxSessionRefresh(server, refreshID: refreshID) else { return }
-            tmuxSessionDiscoveryStates[server.id] = tmuxSessionDiscoveryState(for: server.id)
-                .finishingRefresh(with: Self.normalizedTmuxSessionNames(names))
-        } catch is CancellationError {
-            guard isCurrentTmuxSessionRefresh(server, refreshID: refreshID) else { return }
-            tmuxSessionDiscoveryStates[server.id] = tmuxSessionDiscoveryState(for: server.id)
-                .cancellingRefresh()
-            return
-        } catch TrustedHostStoreError.hostKeyTrustRequired(let challenge) {
-            guard isCurrentTmuxSessionRefresh(server, refreshID: refreshID) else { return }
-            tmuxSessionDiscoveryStates[server.id] = tmuxSessionDiscoveryState(for: server.id)
-                .failingRefresh(hostKeyChallenge: challenge)
+            sshAuth = try await resolveSSHAuth(for: server)
         } catch {
-            guard isCurrentTmuxSessionRefresh(server, refreshID: refreshID) else { return }
-            // Discovery is auxiliary: its failure stays in the server's
-            // discovery state and never replaces the app route.
-            var executableProblem: TmuxExecutableProblem?
-            if case .remoteExit(let status, let stderr) = error as? TmuxSessionDiscoveryError {
-                executableProblem = TmuxExecutableProblem(exitStatus: status, output: stderr)
+            guard isCurrentSessionRefresh(server, refreshID: refreshID) else { return }
+            sessionDiscoveries[server.id] = sessionDiscovery(for: server.id).mapping {
+                Self.applying(.failure(error), to: $0, backend: nil, configuredPath: nil)
             }
-            tmuxSessionDiscoveryStates[server.id] = tmuxSessionDiscoveryState(for: server.id)
-                .failingRefresh(executableProblem: executableProblem)
+            return
+        }
+        guard isCurrentSessionRefresh(server, refreshID: refreshID) else { return }
+        let discoveryTarget = target(
+            server: server,
+            workspace: SavedWorkspace(serverID: server.id, sessionName: ""),
+            sshAuth: sshAuth
+        )
+        let dependencies = dependencies
+        // Each child awaits before building its tuple: optimized Swift 6.3 and 6.4 builds return the wrong first
+        // element from a tuple expression that contains the `await`.
+        await withTaskGroup(of: (SessionBackend, Result<SessionListing, Error>).self) { group in
+            group.addTask {
+                do {
+                    let listing = try await dependencies.discoverTmuxSessions(for: discoveryTarget)
+                    return (.tmux, .success(listing))
+                } catch {
+                    return (.tmux, .failure(error))
+                }
+            }
+            group.addTask {
+                do {
+                    let listing = try await dependencies.discoverHerdrSessions(for: discoveryTarget)
+                    return (.herdr, .success(listing))
+                } catch {
+                    return (.herdr, .failure(error))
+                }
+            }
+            for await (backend, result) in group {
+                guard isCurrentSessionRefresh(server, refreshID: refreshID) else { continue }
+                var discovery = sessionDiscovery(for: server.id)
+                discovery[backend] = Self.applying(
+                    result,
+                    to: discovery[backend],
+                    backend: backend,
+                    configuredPath: server.executablePath(for: backend)
+                )
+                sessionDiscoveries[server.id] = discovery
+            }
         }
     }
 
-    private static func normalizedTmuxSessionNames(_ names: [String]) -> [String] {
-        var seen = Set<String>()
-        return names.filter { !$0.isEmpty && seen.insert($0).inserted }
+    /// Discovery is auxiliary: a failure stays in the server's discovery state and never replaces the app
+    /// route. `backend` is nil for a failure before either backend ran; `configuredPath` is the backend's
+    /// path set in Edit Server, nil for Automatic.
+    private static func applying(
+        _ result: Result<SessionListing, Error>,
+        to state: SessionDiscoveryState,
+        backend: SessionBackend?,
+        configuredPath: String?
+    ) -> SessionDiscoveryState {
+        switch result {
+        case .success(let listing):
+            return state.finishingRefresh(with: SessionListing(
+                executablePath: listing.executablePath,
+                sessions: normalizedSessions(listing.sessions)
+            ))
+        case .failure(let error) where error is CancellationError:
+            return state.cancellingRefresh()
+        case .failure(SecureEnclaveSSHError.unavailableWhileLocked):
+            // The key waits for the device to be unlocked: the check didn't run, as one cancelled didn't.
+            return state.cancellingRefresh()
+        case .failure(TrustedHostStoreError.hostKeyTrustRequired(let challenge)):
+            return state.failingRefresh(hostKeyChallenge: challenge)
+        case .failure(let error):
+            return state.failingRefresh(
+                problem: backend == nil ? nil : BackendProblem(discoveryError: error, path: configuredPath)
+            )
+        }
     }
 
-    private func isCurrentTmuxSessionRefresh(
+    private static func normalizedSessions(_ sessions: [DiscoveredSession]) -> [DiscoveredSession] {
+        var seen = Set<String>()
+        return sessions.filter { !$0.name.isEmpty && seen.insert($0.name).inserted }
+    }
+
+    private func isCurrentSessionRefresh(
         _ server: SavedServer,
         refreshID: UUID
     ) -> Bool {
-        tmuxSessionRefreshes[server.id]?.id == refreshID
+        sessionRefreshes[server.id]?.id == refreshID
             && library.server(id: server.id) == server
     }
 
-    private func finishTmuxSessionRefresh(
+    private func finishSessionRefresh(
         for serverID: SavedServer.ID,
         refreshID: UUID
     ) {
-        guard tmuxSessionRefreshes[serverID]?.id == refreshID else { return }
-        tmuxSessionRefreshes.removeValue(forKey: serverID)
+        guard sessionRefreshes[serverID]?.id == refreshID else { return }
+        sessionRefreshes.removeValue(forKey: serverID)
     }
 
-    private func invalidateTmuxSessionRefresh(for serverID: SavedServer.ID) {
-        tmuxSessionRefreshes.removeValue(forKey: serverID)?.task.cancel()
-        tmuxSessionDiscoveryStates.removeValue(forKey: serverID)
+    private func invalidateSessionRefresh(for serverID: SavedServer.ID) {
+        sessionRefreshes.removeValue(forKey: serverID)?.task.cancel()
+        sessionDiscoveries.removeValue(forKey: serverID)
     }
 
-    private func cancelTmuxSessionRefreshForInteractiveConnection(
+    private func cancelSessionRefreshForInteractiveConnection(
         serverID: SavedServer.ID
     ) {
-        guard let refresh = tmuxSessionRefreshes.removeValue(forKey: serverID) else { return }
+        guard let refresh = sessionRefreshes.removeValue(forKey: serverID) else { return }
         refresh.task.cancel()
-        tmuxSessionDiscoveryStates[serverID] = tmuxSessionDiscoveryState(for: serverID)
-            .cancellingRefresh()
+        sessionDiscoveries[serverID] = sessionDiscovery(for: serverID)
+            .mapping { $0.cancellingRefresh() }
     }
 
-    private func cancelAllTmuxSessionRefreshes() {
-        let refreshes = tmuxSessionRefreshes
-        tmuxSessionRefreshes.removeAll()
+    private func cancelAllSessionRefreshes() {
+        let refreshes = sessionRefreshes
+        sessionRefreshes.removeAll()
         for (serverID, refresh) in refreshes {
             refresh.task.cancel()
-            tmuxSessionDiscoveryStates[serverID] = tmuxSessionDiscoveryState(for: serverID)
-                .cancellingRefresh()
+            sessionDiscoveries[serverID] = sessionDiscovery(for: serverID)
+                .mapping { $0.cancellingRefresh() }
         }
     }
 
@@ -2163,77 +2674,129 @@ final class RemuxRootModel: ObservableObject {
         )
     }
 
-    private func replaceTerminalScreenModel(for session: ActiveTerminalSession) {
-        // Carry the previous attempt's viewport into the replacement so
-        // it attaches already sized (captures land at this width).
-        let carriedClientSize = terminalScreenModels.first(where: {
+    /// With `continuingHerdrRecovery`, a Herdr replacement takes over the previous model's recovery, if it
+    /// was reconnecting by itself. Otherwise it starts as a first connection, which reports a failure
+    /// instead of retrying.
+    private func replaceTerminalRuntime(
+        for session: ActiveTerminalSession,
+        continuingHerdrRecovery: Bool = false
+    ) {
+        let previous = terminalRuntimes.first(where: {
             $0.key.workspaceID == session.id
-        })?.value.carriedClientSize
-        stopTerminalScreenModels(workspaceID: session.id, reason: .replacedByNewAttempt)
+        })?.value
+        stopTerminalRuntimes(workspaceID: session.id, reason: .replacedByNewAttempt)
         let key = TerminalRuntimeAttemptKey(session: session)
-        let transportFactory: TmuxScreenModel.TransportFactory = { [preparedTransportCoordinator] target in
-            preparedTransportCoordinator.claimOrCreateTransport(for: target)
+        let onRuntimeStateChange: (TerminalRuntimeStateUpdate) -> Void = { [weak self] update in
+            guard let self else { return }
+            _ = self.handleTerminalRuntimeStateUpdate(update)
         }
-        let model = terminalScreenModelFactory(
-            session.target,
-            session.instanceID,
-            transportFactory,
-            { [weak self] update in
-                guard let self else { return }
-                _ = self.handleTerminalRuntimeStateUpdate(update)
-            },
-            carriedClientSize
-        )
-        terminalScreenModels[key] = model
+        let runtime: TerminalRuntime
+        switch session.target.workspace.backend {
+        case .tmux:
+            // Carry the previous attempt's viewport into the replacement so
+            // it attaches already sized (captures land at this width).
+            var carriedClientSize: TmuxSessionController.ClientSize?
+            if case .tmux(let previousModel)? = previous {
+                carriedClientSize = previousModel.carriedClientSize
+            }
+            let transportFactory: TmuxScreenModel.TransportFactory = { [preparedTransportCoordinator] target in
+                preparedTransportCoordinator.claimOrCreateTransport(for: target)
+            }
+            runtime = .tmux(terminalScreenModelFactory(
+                session.target,
+                session.instanceID,
+                transportFactory,
+                onRuntimeStateChange,
+                carriedClientSize
+            ))
+        case .herdr:
+            let target = session.target
+            let previousModel: HerdrScreenModel? = if case .herdr(let herdr)? = previous { herdr } else { nil }
+            let model = HerdrScreenModel(
+                target: target,
+                sessionInstanceID: session.instanceID,
+                openBridge: { [dependencies] kind in
+                    try await dependencies.openHerdrBridge(for: target, kind: kind)
+                },
+                onRuntimeStateChange: onRuntimeStateChange,
+                onNotification: { [weak self] event in
+                    self?.handleHerdrNotification(event, from: key)
+                },
+                mayReconnectByItself: { [weak self] model in
+                    self?.herdrRuntimeMayReconnectByItself(model, key) ?? false
+                },
+                continuing: continuingHerdrRecovery ? previousModel?.recoveryHandoff : nil,
+                zoomKeepers: dependencies.herdrZoomKeepers
+            )
+            // The replacement starts at the previous model's viewport: its screen reports a size only
+            // when the size changes, and not while a sheet covers it.
+            if let viewport = previousModel?.lastViewport {
+                model.prepareViewport(size: viewport.size, scale: viewport.scale)
+            }
+            runtime = .herdr(model)
+        }
+        terminalRuntimes[key] = runtime
+        runtime.setSelected(state == .terminal(session.id))
     }
 
     private func applyCurrentAppLifecyclePhase(to session: ActiveTerminalSession) {
         if let currentAppLifecyclePhase {
-            terminalScreenModels[TerminalRuntimeAttemptKey(session: session)]?
+            terminalRuntimes[TerminalRuntimeAttemptKey(session: session)]?
                 .handleAppLifecyclePhase(currentAppLifecyclePhase)
         }
     }
 
-    private func stopTerminalScreenModels(
+    /// The root shows the selected session, outside Home; another session and Home hide it, and the
+    /// sheets over it don't.
+    private func reconcileRuntimeSelection() {
+        for session in activeSessions {
+            terminalRuntimes[TerminalRuntimeAttemptKey(session: session)]?
+                .setSelected(state == .terminal(session.id))
+        }
+    }
+
+    private func stopTerminalRuntimes(
         workspaceID: SavedWorkspace.ID,
         reason: TerminalRuntimeStopReason = .sessionEnded
     ) {
-        stopTerminalScreenModels(reason: reason) { key, _ in
+        stopTerminalRuntimes(reason: reason) { key, _ in
             key.workspaceID == workspaceID
         }
     }
 
-    private func stopTerminalScreenModels(serverID: SavedServer.ID) {
-        stopTerminalScreenModels { key, _ in
+    private func stopTerminalRuntimes(serverID: SavedServer.ID) {
+        stopTerminalRuntimes { key, _ in
             return activeSessions.contains {
                 $0.id == key.workspaceID && $0.target.server.id == serverID
             }
         }
     }
 
-    private func stopAllTerminalScreenModels() {
-        stopTerminalScreenModels { _, _ in true }
+    private func stopAllTerminalRuntimes() {
+        stopTerminalRuntimes { _, _ in true }
     }
 
-    private func stopTerminalScreenModels(
+    private func stopTerminalRuntimes(
         reason: TerminalRuntimeStopReason = .sessionEnded,
-        where shouldStop: (TerminalRuntimeAttemptKey, TmuxScreenModel) -> Bool
+        where shouldStop: (TerminalRuntimeAttemptKey, TerminalRuntime) -> Bool
     ) {
-        let removed = terminalScreenModels.filter(shouldStop)
-        for key in removed.keys {
-            terminalScreenModels[key] = nil
+        let removed = terminalRuntimes.filter(shouldStop)
+        for (key, runtime) in removed {
+            terminalRuntimes[key] = nil
+            // As Herdr's client drops a machine's notifications when it lets the machine go.
+            if case .herdr = runtime { herdrNotifications.retire(key.workspaceID) }
         }
-        for model in removed.values {
+        for runtime in removed.values {
             // Teardown ordering (surface unregister/free before terminal
             // release, link before controller) is owned by the model; the
             // task retains it until shutdown completes.
-            Task { await model.stop(reason) }
+            Task { await runtime.stop(reason) }
         }
     }
 
     private func transitionToFailed(_ error: any Error) {
         finishSetupSession(currentSetupID)
-        stopAllTerminalScreenModels()
+        stopAllTerminalRuntimes()
         activeSessions.removeAll()
         state = .failed(String(describing: error))
     }
@@ -2246,6 +2809,9 @@ final class RemuxRootModel: ObservableObject {
               selectedID == update.workspaceID else {
             return nil
         }
+        // A Herdr session reconnects by itself, on Herdr's schedule.
+        let key = TerminalRuntimeAttemptKey(workspaceID: update.workspaceID, instanceID: update.instanceID)
+        if case .herdr? = terminalRuntimes[key] { return nil }
         guard let reason = update.state.disconnectedReason,
               reason.allowsAutomaticReconnect else {
             return nil
@@ -2284,15 +2850,20 @@ final class RemuxRootModel: ObservableObject {
         case .applied(let state),
              .automaticReconnectStarted(_, let state),
              .automaticReconnectSkipped(_, let state):
+            var fields = [
+                "instanceID": update.instanceID.uuidString,
+                "source": update.source.traceLabel,
+                "state": state.traceLabel,
+                "workspaceID": update.workspaceID.uuidString,
+            ]
+            // Most kinds have the same words on the session's screen each time; this is what went wrong.
+            if let reason = state.disconnectedReason {
+                fields["reason"] = reason.message
+            }
             GhosttyRuntimeTrace.flowEventIfActive(
                 sessionOpenFlowID(update.workspaceID),
                 event: "model.runtimeState.applied",
-                fields: [
-                    "instanceID": update.instanceID.uuidString,
-                    "source": update.source.traceLabel,
-                    "state": state.traceLabel,
-                    "workspaceID": update.workspaceID.uuidString,
-                ]
+                fields: fields
             )
         }
 
@@ -2309,11 +2880,17 @@ final class RemuxRootModel: ObservableObject {
         }
     }
 
-    private func prepareTransport(
+    /// Herdr's bridge claims its SSH connection when its model opens it.
+    private func prepareTmuxTransport(
         for target: SessionTarget,
         reason: RemuxPreparedTransportPrepareReason
     ) {
-        preparedTransportCoordinator.prepareTransport(for: target, reason: reason)
+        switch target.workspace.backend {
+        case .tmux:
+            preparedTransportCoordinator.prepareTransport(for: target, reason: reason)
+        case .herdr:
+            break
+        }
     }
 
     private func scheduleLibrarySSHPrewarm(snapshot: ConnectionLibrarySnapshot) {
@@ -2336,7 +2913,7 @@ final class RemuxRootModel: ObservableObject {
                 )
             },
             onEligibleTarget: { [weak self] target in
-                self?.prepareTransport(for: target, reason: .library)
+                self?.prepareTmuxTransport(for: target, reason: .library)
             }
         )
     }

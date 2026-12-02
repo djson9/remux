@@ -13,6 +13,7 @@ from package import package
 from publish import OTA_DIRECTORY, publish as publish_package
 
 REPO = Path(__file__).resolve().parents[2]
+RELEASE_DIRECTORY = Path("/Volumes/T4/remux/releases")
 
 
 def run(*args, **kwargs):
@@ -34,8 +35,8 @@ def release(build, publish):
     profile = os.environ["REMUX_PROFILE_UUID"]
     os.environ["DEVICE_UDID"]  # Required membership is independently checked by the lane.
     ruby = Path.home() / ".rbenv/versions/3.2.2/bin/ruby"
-    output = Path(tempfile.mkdtemp(prefix="remux-ota-", dir="/tmp"))
-    retained = Path.home() / ".local/share/remux/releases" / build
+    output = Path(tempfile.mkdtemp(prefix="remux-ota-", dir="/Volumes/T4/tmp"))
+    retained = RELEASE_DIRECTORY / build
     retained.mkdir(parents=True, exist_ok=False)
     result = retained / "signing-result.json"
     # The caller prepares the generated project and pinned GhosttyKit first.

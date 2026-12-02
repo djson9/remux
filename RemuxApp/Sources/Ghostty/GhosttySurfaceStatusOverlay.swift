@@ -1,11 +1,14 @@
 import SwiftUI
 
 struct GhosttySurfaceStatusOverlay: View {
-    @Environment(\.ghosttyTerminalChromeStyle) private var chromeStyle
-
     let projection: GhosttyTerminalStatusOverlayProjection
     let loadingTitle: String
+    let sessionName: String
+    /// The session's server, as Remux names it.
+    let serverName: String
     let onReconnect: () -> Void
+    let onCloseSession: () -> Void
+    let onRestartSession: () -> Void
     let onUpdateCredentials: () -> Void
     let onEditServer: () -> Void
     let onCancel: () -> Void
@@ -20,11 +23,14 @@ struct GhosttySurfaceStatusOverlay: View {
     }
 
     private var overlayAlignment: Alignment {
-        if case .failed = projection {
+        switch projection {
+        case .failed:
             return .bottom
+        case .switching:
+            return .center
+        default:
+            return .topLeading
         }
-
-        return .topLeading
     }
 
     private var allowsHitTesting: Bool {
@@ -42,15 +48,13 @@ struct GhosttySurfaceStatusOverlay: View {
             openingSessionOverlay(accessibilityIdentifier: "terminal.status.starting")
 
         case .commandFailure(let commandFailureMessage):
-            Text(commandFailureMessage)
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .foregroundStyle(Color.white.opacity(0.88))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color.black.opacity(0.62))
-                .clipShape(Capsule())
-                .padding(10)
-                .accessibilityIdentifier("terminal.command.failure")
+            noticeCapsule(commandFailureMessage, accessibilityIdentifier: "terminal.command.failure")
+
+        case .notice(let message):
+            noticeCapsule(message, accessibilityIdentifier: "terminal.notice")
+
+        case .switching(let tab):
+            switchingCapsule(tab)
 
         case .waitingForPanes:
             openingSessionOverlay(accessibilityIdentifier: "terminal.status.waiting")
@@ -62,9 +66,48 @@ struct GhosttySurfaceStatusOverlay: View {
                 .opacity(0.01)
                 .accessibilityIdentifier("terminal.status.ready")
 
-        case .failed(let message, let reason):
-            repairPanel(message: message, reason: reason)
+        case .failed(_, let reason):
+            repairPanel(GhosttyRepairPanelContent(reason: reason, sessionName: sessionName, serverName: serverName))
         }
+    }
+
+    private func noticeCapsule(_ message: String, accessibilityIdentifier: String) -> some View {
+        Text(message)
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .foregroundStyle(Color.white.opacity(0.88))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.black.opacity(0.62))
+            .clipShape(Capsule())
+            .padding(10)
+            .accessibilityIdentifier(accessibilityIdentifier)
+    }
+
+    /// The notice's capsule with a spinner, while the screen still shows the tab before.
+    private func switchingCapsule(_ tab: String) -> some View {
+        HStack(spacing: 6) {
+            ProgressView()
+                .controlSize(.mini)
+                .tint(Color.white.opacity(0.88))
+            HStack(spacing: 0) {
+                Text("Switching to ")
+                    .fixedSize()
+                Text(tab)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .font(.system(size: 12, weight: .semibold, design: .rounded))
+        .foregroundStyle(Color.white.opacity(0.88))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.black.opacity(0.62))
+        .clipShape(Capsule())
+        .frame(maxWidth: 280)
+        .padding(10)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Switching to \(tab)")
+        .accessibilityIdentifier("terminal.status.switching")
     }
 
     private func openingSessionOverlay(accessibilityIdentifier: String) -> some View {
@@ -77,32 +120,33 @@ struct GhosttySurfaceStatusOverlay: View {
             .accessibilityIdentifier(accessibilityIdentifier)
     }
 
-    private func repairPanel(
-        message: String,
-        reason: TerminalDisconnectReason?
-    ) -> some View {
+    private func repairPanel(_ content: GhosttyRepairPanelContent) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(caption(for: reason))
-                    .font(.system(size: 10, weight: .semibold))
-                    .tracking(1.0)
-                    .foregroundStyle(GhosttySheetPalette.tertiary)
-
-                Text(title(for: reason))
+                Text(content.title)
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(GhosttySheetPalette.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Text(displayMessage(for: reason, fallback: message))
+                Text(content.message)
                     .font(.system(size: 13, weight: .medium, design: .rounded))
                     .foregroundStyle(GhosttySheetPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 2)
+
+                if let detail = content.detail {
+                    Text(detail)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(GhosttySheetPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("terminal.status.detail")
+                }
             }
 
-            if let hostKeyVerification = hostKeyVerification(for: reason?.hostKeyChallenge) {
-                Text(hostKeyVerification)
+            if let hostKey = content.hostKey {
+                Text(hostKey)
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(GhosttySheetPalette.secondary)
                     .lineLimit(2)
@@ -118,7 +162,18 @@ struct GhosttySurfaceStatusOverlay: View {
                 }
             }
 
-            repairActions(for: reason)
+            HStack(spacing: 12) {
+                ForEach(content.actions, id: \.accessibilityIdentifier) { action in
+                    GhosttyRepairActionButton(
+                        title: action.title,
+                        systemName: action.systemImage,
+                        accessibilityIdentifier: action.accessibilityIdentifier,
+                        isPrimary: action.isPrimary,
+                        action: handler(for: action.kind)
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(16)
         .frame(maxWidth: 560, alignment: .leading)
@@ -129,164 +184,16 @@ struct GhosttySurfaceStatusOverlay: View {
         .accessibilityIdentifier("terminal.status.failed")
     }
 
-    @ViewBuilder
-    private func repairActions(for reason: TerminalDisconnectReason?) -> some View {
-        if let challenge = reason?.hostKeyChallenge {
-            HStack(spacing: 12) {
-                GhosttyRepairActionButton(
-                    title: "Cancel",
-                    systemName: "xmark",
-                    accessibilityIdentifier: "terminal.status.hostKey.cancel",
-                    chromeStyle: chromeStyle,
-                    action: onCancel
-                )
-
-                if challenge.receivedKeyFingerprint != nil {
-                    GhosttyRepairActionButton(
-                        title: trustActionTitle(for: challenge),
-                        systemName: "checkmark.shield",
-                        accessibilityIdentifier: "terminal.status.hostKey.updateTrust",
-                        chromeStyle: chromeStyle,
-                        isPrimary: true,
-                        action: onTrustHostKey
-                    )
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else if reason?.kind == .authentication {
-            HStack {
-                GhosttyRepairActionButton(
-                    title: "Update Credentials",
-                    systemName: "key",
-                    accessibilityIdentifier: "terminal.status.auth.updateCredentials",
-                    chromeStyle: chromeStyle,
-                    isPrimary: true,
-                    action: onUpdateCredentials
-                )
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else if reason?.kind == .serverUnreachable || reason?.kind == .tmuxUnavailable {
-            let identifierKind = reason?.kind == .tmuxUnavailable ? "tmux" : "unreachable"
-            HStack(spacing: 12) {
-                GhosttyRepairActionButton(
-                    title: "Retry",
-                    systemName: "arrow.clockwise",
-                    accessibilityIdentifier: "terminal.status.\(identifierKind).retry",
-                    chromeStyle: chromeStyle,
-                    isPrimary: true,
-                    action: onReconnect
-                )
-
-                GhosttyRepairActionButton(
-                    title: "Edit Server",
-                    systemName: "slider.horizontal.3",
-                    accessibilityIdentifier: "terminal.status.\(identifierKind).editServer",
-                    chromeStyle: chromeStyle,
-                    action: onEditServer
-                )
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            HStack {
-                GhosttyRepairActionButton(
-                    title: "Reconnect",
-                    systemName: "arrow.clockwise",
-                    accessibilityIdentifier: "terminal.status.reconnect",
-                    chromeStyle: chromeStyle,
-                    isPrimary: true,
-                    action: onReconnect
-                )
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+    private func handler(for kind: GhosttyRepairPanelContent.Action.Kind) -> () -> Void {
+        switch kind {
+        case .cancel: onCancel
+        case .trustHostKey: onTrustHostKey
+        case .updateCredentials: onUpdateCredentials
+        case .retry, .reconnect: onReconnect
+        case .editServer: onEditServer
+        case .close: onCloseSession
+        case .restart: onRestartSession
         }
-    }
-
-    private func title(for reason: TerminalDisconnectReason?) -> String {
-        if let challenge = reason?.hostKeyChallenge {
-            switch challenge.kind {
-            case .unknown:
-                return "Verify Server"
-            case .changed:
-                return "Host Key Changed"
-            }
-        }
-
-        if reason?.kind == .authentication {
-            return "Authentication Failed"
-        }
-
-        if reason?.kind == .serverUnreachable {
-            return "Server Unreachable"
-        }
-
-        if reason?.kind == .tmuxUnavailable {
-            return "tmux Unavailable"
-        }
-
-        return "Disconnected"
-    }
-
-    private func caption(for reason: TerminalDisconnectReason?) -> String {
-        if reason?.hostKeyChallenge != nil {
-            return "SECURITY"
-        }
-
-        if reason?.kind == .authentication {
-            return "AUTHENTICATION"
-        }
-
-        if reason?.kind == .serverUnreachable {
-            return "CONNECTION"
-        }
-
-        if reason?.kind == .tmuxUnavailable {
-            return "TMUX"
-        }
-
-        return "TERMINAL"
-    }
-
-    private func displayMessage(for reason: TerminalDisconnectReason?, fallback: String) -> String {
-        if let challenge = reason?.hostKeyChallenge {
-            switch challenge.kind {
-            case .unknown:
-                return "This is the first time Remux has seen the SSH host key for \(challenge.host). Trust it only if this fingerprint matches the server you expect."
-            case .changed:
-                return "The SSH host key for \(challenge.host) changed. Update trust only if this matches the server you expect."
-            }
-        }
-
-        if reason?.kind == .authentication {
-            return "The saved credentials were rejected. Update them to retry this session."
-        }
-
-        if reason?.kind == .serverUnreachable {
-            return "Remux could not reach the server. Check the address, port, network, or VPN."
-        }
-
-        return fallback
-    }
-
-    private func trustActionTitle(for challenge: SSHHostKeyTrustChallenge?) -> String {
-        guard let challenge else { return "Trust Server" }
-        switch challenge.kind {
-        case .unknown:
-            return "Trust Server"
-        case .changed:
-            return "Update Trust"
-        }
-    }
-
-    private func hostKeyVerification(for challenge: SSHHostKeyTrustChallenge?) -> String? {
-        guard let challenge else {
-            return nil
-        }
-
-        guard let fingerprint = challenge.receivedKeyFingerprint else {
-            return "Fingerprint unavailable. Trust is unavailable."
-        }
-
-        return "Received \(challenge.receivedKeyType) \(fingerprint)"
     }
 }
 
@@ -294,7 +201,6 @@ private struct GhosttyRepairActionButton: View {
     let title: String
     let systemName: String
     let accessibilityIdentifier: String
-    let chromeStyle: GhosttyTerminalChromeStyle
     var isPrimary = false
     let action: () -> Void
 
@@ -312,7 +218,7 @@ private struct GhosttyRepairActionButton: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
             }
-            .foregroundStyle(isPrimary ? chromeStyle.accent : GhosttySheetPalette.primary)
+            .foregroundStyle(isPrimary ? RemuxAccent.fill : GhosttySheetPalette.primary)
             .padding(.horizontal, 16)
             .frame(height: 38)
         }

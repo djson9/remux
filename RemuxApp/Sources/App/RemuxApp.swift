@@ -1,6 +1,5 @@
 import GhosttyKit
 import SwiftUI
-import UIKit
 
 enum GhosttyKitBuildModePolicy {
     static func releaseValidationFailure(for mode: ghostty_build_mode_e) -> String? {
@@ -28,6 +27,7 @@ enum GhosttyKitBuildModePolicy {
 @main
 struct RemuxApp: App {
     init() {
+        GhosttyKeyboardWindowTracker.shared.start()
         #if !DEBUG
         if let failure = GhosttyKitBuildModePolicy.releaseValidationFailure(
             for: ghostty_info().build_mode
@@ -40,12 +40,6 @@ struct RemuxApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-                    Task { await RemuxParakeetModel.shared.releaseWhenIdle() }
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-                    Task { await RemuxParakeetModel.shared.releaseWhenIdle() }
-                }
         }
     }
 }

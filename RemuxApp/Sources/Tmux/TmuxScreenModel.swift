@@ -16,20 +16,15 @@ final class TmuxScreenModel: ObservableObject {
     /// Presents this session to `GhosttySurfaceScreen` through the
     /// `GhosttyTerminalScreenModeling` boundary.
     let terminalScreenAdapter = TmuxTerminalScreenAdapter()
-    let terminalPreviewClient: TerminalPreviewClient?
 
     @Published private(set) var session: TmuxTerminalSession?
     @Published private(set) var startupFailure: String?
 
-    var runtimeConnectionTarget: SessionTarget { target }
-
     /// The viewport the root carries into the replacement model on
-    /// reconnect for a sized attach. Prefers the last size reported
-    /// with the viewport in its settled shape, so disconnecting while
-    /// the keyboard is up does not make the next attach first-paint
-    /// at the keyboard-shrunken size.
+    /// reconnect for a sized attach. The keyboard doesn't change it, so the
+    /// last size submitted is the terminal's settled size.
     var carriedClientSize: TmuxSessionController.ClientSize? {
-        lastStableClientSize ?? lastSubmittedClientSize
+        lastSubmittedClientSize
     }
 
     /// True when no connection exists or is in progress, so the root
@@ -54,8 +49,6 @@ final class TmuxScreenModel: ObservableObject {
     private var stopped = false
     private var initialViewport: TmuxControlViewport?
     private var lastSubmittedClientSize: TmuxSessionController.ClientSize?
-    private var lastStableClientSize: TmuxSessionController.ClientSize?
-    private var viewportIsStable = true
     private var lastViewportPointSize: CGSize?
     private var lastViewportScale: CGFloat?
 
@@ -79,7 +72,6 @@ final class TmuxScreenModel: ObservableObject {
         do {
             runtime = try GhosttyKitRuntime(terminalSettings: target.terminalSettings)
         } catch {
-            self.terminalPreviewClient = nil
             startupFailure = String(describing: error)
             report(.disconnected(Self.runtimeStartFailureReason))
             return
@@ -92,17 +84,6 @@ final class TmuxScreenModel: ObservableObject {
         )
 
         let transport = transportFactory(target)
-        if let provider = (transport as? any TmuxControlTransportSFTPProviding)?
-            .sessionSFTPClientProvider {
-            self.terminalPreviewClient = TerminalPreviewClient(
-                provider: provider,
-                liveForwardProvider:
-                    (transport as? any TmuxControlTransportLiveForwardProviding)?
-                        .sessionLiveForwardProvider
-            )
-        } else {
-            self.terminalPreviewClient = nil
-        }
         let session = TmuxTerminalSession(
             app: runtime.appHandle,
             transport: transport,
@@ -112,6 +93,7 @@ final class TmuxScreenModel: ObservableObject {
             paneViewTheme: { [weak self, target] in
                 self?.currentTerminalSettings.theme ?? target.terminalSettings.theme
             },
+            tmuxPath: target.server.tmuxExecutablePath,
             zoomOwner: TmuxZoomOwner(serverID: target.server.id)
         )
         self.session = session
@@ -125,8 +107,8 @@ final class TmuxScreenModel: ObservableObject {
                     claimActiveViewport: claimActiveViewport
                 )
             },
-            viewportStabilityHandler: { [weak self] stable in
-                self?.setViewportStability(stable)
+            keyboardViewportHandler: { [weak self] request in
+                self?.updateKeyboardViewport(request)
             }
         )
 
@@ -167,33 +149,14 @@ final class TmuxScreenModel: ObservableObject {
         }
     }
 
-    func terminalPreviewPathResolver(
-        for candidate: TerminalPreviewCandidate,
-        from surfaceID: UUID
-    ) -> TerminalPreviewSession.PathResolver {
-        switch candidate.target {
-        case .localhost:
-            // Live targets carry their destination; the session never
-            // invokes this resolver for them.
-            return { "" }
-        case .file(.absolute(let remotePath)):
-            return { remotePath }
-        case .file(.relative(let path)):
-            guard let controller = session?.controller,
-                  let paneID = terminalScreenAdapter.tmuxPaneID(for: surfaceID)
-            else {
-                return {
-                    throw TmuxSessionController.PaneCurrentDirectoryError
-                        .paneUnavailable
-                }
-            }
-            let relativePath = TerminalPreviewPath.relative(path)
-            return {
-                let currentDirectory = try await controller
-                    .paneCurrentDirectory(for: paneID)
-                return try relativePath.resolved(relativeTo: currentDirectory)
-            }
+    /// The current directory of the pane `surfaceID` shows, which tmux is asked for when a preview loads.
+    func paneCurrentDirectory(from surfaceID: UUID) -> @Sendable () async throws -> String {
+        guard let controller = session?.controller,
+              let paneID = terminalScreenAdapter.tmuxPaneID(for: surfaceID)
+        else {
+            return { throw TmuxSessionController.PaneCurrentDirectoryError.paneUnavailable }
         }
+        return { try await controller.paneCurrentDirectory(for: paneID) }
     }
 
     private func connect(viewport: TmuxControlViewport) {
@@ -203,9 +166,18 @@ final class TmuxScreenModel: ObservableObject {
             rows: UInt32(viewport.rows)
         )
         lastSubmittedClientSize = initialSize
-        if viewportIsStable { lastStableClientSize = initialSize }
         report(currentRuntimeState(for: session?.state ?? .attaching, connecting: true))
         session?.connect(viewport: viewport)
+    }
+
+    /// Measures the area above the keyboard as the client's viewport is measured, for the window size.
+    private func updateKeyboardViewport(_ request: GhosttyKeyboardViewportRequest?) {
+        guard let session else { return }
+        guard let request else { return session.setKeyboardTarget(nil) }
+        // An area that can't be measured leaves the keyboard's window as it is.
+        guard let runtime, let viewport = try? runtime.measureTmuxViewport(size: request.size, scale: request.scale)
+        else { return }
+        session.setKeyboardTarget(viewport.rows)
     }
 
     private func prepareInitialViewport(
@@ -256,7 +228,6 @@ final class TmuxScreenModel: ObservableObject {
         guard sizeChanged || claimActiveViewport else { return false }
         if sizeChanged {
             lastSubmittedClientSize = size
-            if viewportIsStable { lastStableClientSize = size }
         }
         controller.setClientSize(
             cols: size.cols,
@@ -266,9 +237,8 @@ final class TmuxScreenModel: ObservableObject {
         return true
     }
 
-    private func setViewportStability(_ stable: Bool) {
-        viewportIsStable = stable
-        if stable { lastStableClientSize = lastSubmittedClientSize }
+    func setSelected(_ selected: Bool) {
+        session?.setSelected(selected)
     }
 
     func handleAppLifecyclePhase(_ phase: GhosttyAppLifecyclePhase) {

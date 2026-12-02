@@ -29,6 +29,8 @@ final class TmuxSessionController: @unchecked Sendable {
         case channelAborted
         case outOfMemory
         case transportClosed
+        /// tmux refused to attach: the server doesn't have the session.
+        case sessionEnded
     }
 
     enum CloseReason: Equatable, Sendable {
@@ -40,8 +42,8 @@ final class TmuxSessionController: @unchecked Sendable {
         let name: String
         let active: Bool
         let zoomed: Bool
-        let width: UInt32
-        let height: UInt32
+        var width: UInt32
+        var height: UInt32
         let activePaneID: TmuxPaneID?
     }
 
@@ -55,8 +57,8 @@ final class TmuxSessionController: @unchecked Sendable {
         let windowID: TmuxWindowID
         let x: UInt32
         let y: UInt32
-        let width: UInt32
-        let height: UInt32
+        var width: UInt32
+        var height: UInt32
         let currentCommand: String
         let currentPath: String
         let phase: Phase
@@ -64,22 +66,19 @@ final class TmuxSessionController: @unchecked Sendable {
 
     struct TopologySnapshot: Equatable, Sendable {
         let sessionName: String
-        let windows: [WindowInfo]
-        let panes: [PaneInfo]
+        var windows: [WindowInfo]
+        var panes: [PaneInfo]
         let activeWindowID: TmuxWindowID?
     }
 
     enum Request: Equatable, Sendable {
         case newWindow
-        case reorderWindow
-        case renameWindow
         case splitPane
         case closePane
         case closeWindow
         case selectWindow
         case selectPane
         case zoomPane
-        case copyMode
         case setClientSize
         case sendInput
     }
@@ -168,7 +167,9 @@ final class TmuxSessionController: @unchecked Sendable {
         var onTopology: @Sendable (TopologySnapshot) -> Void = { _ in }
         var onPaneRemoved: @Sendable (TmuxPaneID) -> Void = { _ in }
         var onPaneTerminal: @Sendable (RetainedPaneTerminal) -> Void = { _ in }
-        var onActivePaneChanged: @Sendable (TmuxPaneID) -> Void = { _ in }
+        /// The active pane's terminal changed, with its synchronized-output state: whether a block is open, and
+        /// how many have begun.
+        var onActivePaneChanged: @Sendable (TmuxPaneID, _ renderHold: Bool, _ renderHoldGeneration: UInt64) -> Void = { _, _, _ in }
         var onPaneSurfaceFailed: @Sendable (TmuxPaneID, TerminalSurfaceHandle?) -> Void = { _, _ in }
         var onRequestFailed: @Sendable (Request) -> Void = { _ in }
     }
@@ -185,40 +186,32 @@ final class TmuxSessionController: @unchecked Sendable {
     private enum NavigationIntent {
         case pane(TmuxPaneID)
         case window(TmuxWindowID, preferredPaneID: TmuxPaneID?)
-        case zoom(
-            TmuxPaneID,
-            desired: Bool,
-            onZoomSubmitted: @Sendable (TmuxWindowID) -> Void
-        )
-    }
-
-    private struct WindowZoomIntent {
-        enum Change {
-            case zoom
-            case unzoom
-            /// Ends Remux's ownership: unzoom and clear this owner's mark.
-            case release
-        }
-
-        let windowIDs: [TmuxWindowID]
-        let change: Change
-        let onZoomSubmitted: @Sendable ([TmuxWindowID]) -> Void
+        case zoom(TmuxPaneID, desired: Bool)
     }
 
     private enum OutstandingRequest {
-        case action(
-            Request,
-            topologyRevisionAtSubmission: UInt64,
-            onSuccess: (@Sendable () -> Void)?
-        )
+        case action(Request, topologyRevisionAtSubmission: UInt64)
+        /// A command Remux sends on its own whose failure is still the
+        /// request's; the topology need not show it before navigation goes on.
+        case unsettledAction(Request)
         case viewportClaim
         case paneCurrentDirectory(
             @Sendable (Result<String, PaneCurrentDirectoryError>) -> Void
         )
         case trackedInput(@Sendable (Bool) -> Void)
-        case zoomMarks(@Sendable ([TmuxZoomMark]) -> Void)
         case stringQuery(@Sendable (String?) -> Void)
-        case windowOrder
+        case zoomMarks
+        case zoomReadback(TmuxWindowID)
+    }
+
+    /// A window's newest zoom command line that tmux hasn't answered yet.
+    private struct ZoomInFlight {
+        let lastToken: UInt64
+        /// A line still unanswered for the window may have claimed its zoom.
+        let mayClaim: Bool
+        /// Whether the window is zoomed once tmux has run every line sent for
+        /// it, if one of them sets its zoom.
+        let endsZoomed: Bool?
     }
 
     let queue: DispatchQueue
@@ -226,30 +219,60 @@ final class TmuxSessionController: @unchecked Sendable {
     private let callbacks: Callbacks
     /// Whose zooms this client marks on their windows; nil records none.
     private let zoomOwner: TmuxZoomOwner?
+    private let zoomCommands: TmuxZoomCommands
+    /// The multi-pane zoom default; nil until it is first set, and again once
+    /// Remux's zooms are released, applying none.
+    private var zoomDefault: TmuxMultipaneZoomDefaultPolicy?
+    /// The windows whose zoom is Remux's, as tmux last read their zoom and
+    /// mark back. Nothing sent changes it until its reply says so.
+    private var ownedZoomWindowIDs: Set<TmuxWindowID> = []
+    private var zoomsInFlight: [TmuxWindowID: ZoomInFlight] = [:]
+    private var didQueryZoomMarks = false
     private var client: ghostty_tmux_client_t?
     private var state: SessionState = .detached(nil)
     private var topology: TopologySnapshot?
-    private var windowOrder: [TmuxWindowID] = []
     private var clientSize: ClientSize?
     private var retainedPaneIDs: Set<TmuxPaneID> = []
     private var surfacesByPaneID: [TmuxPaneID: TerminalSurfaceHandle] = [:]
     private var requestsByToken: [UInt64: OutstandingRequest] = [:]
     private var deferredNavigationIntent: NavigationIntent?
-    private var deferredWindowZoomIntent: WindowZoomIntent?
     private var successfulMutationRequiredAfterRevision: UInt64?
     private var viewportClaimAwaitingTopology = false
     private var topologyRevision: UInt64 = 0
     private var outboundSink: (@Sendable (Data) -> Void)?
     private var shuttingDown = false
+    /// Panes whose program holds their drawing (synchronized output), each with the hold it was last seen to begin
+    /// and when that hold times out.
+    private var renderHolds: [TmuxPaneID: RenderHold] = [:]
+    /// The size this client last asked for a window under the software keyboard, kept after it is cleared until
+    /// tmux shows the window at the client's size again (writer queue). Only that size or the client's own counts as
+    /// this client's doing; any other, as another client's once the keyboard's size is cleared, is claimed back.
+    private var keyboardWindowSize: (windowID: TmuxWindowID, cols: UInt16, rows: UInt16)?
+    /// A keyboard size is asked for `keyboardWindowSize`'s window (writer queue).
+    private var keyboardSizeAsked = false
+    private var renderHoldTimer: DispatchSourceTimer?
+    private let renderHoldTimeout: DispatchTimeInterval
+
+    private struct RenderHold {
+        let generation: UInt64
+        let deadline: DispatchTime
+    }
+
+    /// A program that never ends its synchronized output would freeze its pane; Ghostty's own process runtime ends a
+    /// hold after one second.
+    static let defaultRenderHoldTimeout: DispatchTimeInterval = .seconds(1)
 
     init(
         callbacks: Callbacks,
         zoomOwner: TmuxZoomOwner? = nil,
-        queue: DispatchQueue = DispatchQueue(label: "remux.tmux.session.writer")
+        queue: DispatchQueue = DispatchQueue(label: "remux.tmux.session.writer"),
+        renderHoldTimeout: DispatchTimeInterval = TmuxSessionController.defaultRenderHoldTimeout
     ) {
         self.callbacks = callbacks
         self.zoomOwner = zoomOwner
+        zoomCommands = TmuxZoomCommands(owner: zoomOwner)
         self.queue = queue
+        self.renderHoldTimeout = renderHoldTimeout
     }
 
     deinit {
@@ -343,13 +366,14 @@ final class TmuxSessionController: @unchecked Sendable {
             failOutstandingTrackedInput()
             failOutstandingStringQueries()
             deferredNavigationIntent = nil
-            deferredWindowZoomIntent = nil
             successfulMutationRequiredAfterRevision = nil
             viewportClaimAwaitingTopology = false
-            guard case .closed = state else {
-                publishState(.detached(.transportClosed))
-                return
-            }
+            if case .closed = state { return }
+            // The client already ended for a reason of its own, such as tmux's
+            // %exit; the channel closing after it is part of that ending, not a
+            // lost connection to reconnect.
+            if case .detached(.some) = state { return }
+            publishState(.detached(.transportClosed))
         }
     }
 
@@ -363,7 +387,6 @@ final class TmuxSessionController: @unchecked Sendable {
             failOutstandingTrackedInput()
             failOutstandingStringQueries()
             deferredNavigationIntent = nil
-            deferredWindowZoomIntent = nil
             successfulMutationRequiredAfterRevision = nil
             viewportClaimAwaitingTopology = false
             guard case .closed = state else {
@@ -384,11 +407,13 @@ final class TmuxSessionController: @unchecked Sendable {
             directoryQueries.forEach { $0(.failure(.sessionUnavailable)) }
             trackedInputCompletions.forEach { $0(false) }
             deferredNavigationIntent = nil
-            deferredWindowZoomIntent = nil
             successfulMutationRequiredAfterRevision = nil
             viewportClaimAwaitingTopology = false
             topology = nil
             clientSize = nil
+            endRenderHoldTracking()
+            keyboardWindowSize = nil
+            keyboardSizeAsked = false
             retainedPaneIDs.removeAll()
             assert(surfacesByPaneID.isEmpty, "terminal surfaces must unregister before client free")
             surfacesByPaneID.removeAll()
@@ -463,9 +488,9 @@ final class TmuxSessionController: @unchecked Sendable {
             failOutstandingTrackedInput()
             failOutstandingStringQueries()
             deferredNavigationIntent = nil
-            deferredWindowZoomIntent = nil
             successfulMutationRequiredAfterRevision = nil
             viewportClaimAwaitingTopology = false
+            endRenderHoldTracking()
             let exit = action.value.exit
             let detail = decodeTmuxString(exit.detail)
             switch exit.reason {
@@ -481,7 +506,7 @@ final class TmuxSessionController: @unchecked Sendable {
             handleTopology(action.value.topology)
 
         case GHOSTTY_TMUX_ACTION_PANE_CHANGED:
-            handlePaneChanged(TmuxPaneID(action.value.pane_id))
+            handlePaneChanged(action.value.pane_change)
 
         case GHOSTTY_TMUX_ACTION_COMMAND_COMPLETE:
             handleCommandCompletion(action.value.command)
@@ -516,7 +541,7 @@ final class TmuxSessionController: @unchecked Sendable {
 
         let snapshot = TopologySnapshot(
             sessionName: decodeTmuxString(action.session_name),
-            windows: orderedWindows(accumulator.windows),
+            windows: accumulator.windows,
             panes: accumulator.panes,
             activeWindowID: accumulator.windows.first(where: \.active)?.id
         )
@@ -531,6 +556,13 @@ final class TmuxSessionController: @unchecked Sendable {
         for paneID in removed {
             retainedPaneIDs.remove(paneID)
             surfacesByPaneID.removeValue(forKey: paneID)
+            renderHolds.removeValue(forKey: paneID)
+        }
+        if !keyboardSizeAsked, let windowID = keyboardWindowSize?.windowID, let clientSize,
+           snapshot.windows.first(where: { $0.id == windowID }).map({
+               $0.width == clientSize.cols && $0.height == clientSize.rows
+           }) ?? true {
+            keyboardWindowSize = nil
         }
         let didBecomeReady = state != .ready
         state = .ready
@@ -540,11 +572,37 @@ final class TmuxSessionController: @unchecked Sendable {
             self.callbacks.onTopology(snapshot)
         }
         admitDeferredMutationsIfPossible()
+        applyZoomDecisions(to: snapshot)
     }
 
-    private func handlePaneChanged(_ paneID: TmuxPaneID) {
+    /// Runs inside the client's topology callback, which it makes before
+    /// queueing its own commands that load the topology's new panes: every
+    /// zoom submitted here reaches tmux first, so each pane is loaded once, at
+    /// the size it is shown at. The enclosing pump drains them.
+    private func applyZoomDecisions(to topology: TopologySnapshot) {
+        preconditionOnWriterQueue()
+        ownedZoomWindowIDs.formIntersection(topology.windows.map(\.id))
+        applyZoomDefault(afterSettingChange: false)
+        if !didQueryZoomMarks {
+            didQueryZoomMarks = true
+            admitZoomMarksQuery()
+        }
+        // A zoom of Remux's that the topology shows gone is forgotten only if
+        // tmux, when the forget runs, also finds it gone.
+        for window in topology.windows
+        where !window.zoomed
+            && ownedZoomWindowIDs.contains(window.id)
+            && zoomsInFlight[window.id] == nil {
+            guard let group = zoomCommands.forgetAndReadback(windowID: window.id) else { continue }
+            _ = admitZoomGroup(group, request: nil) { _ in nil }
+        }
+    }
+
+    private func handlePaneChanged(_ change: ghostty_tmux_pane_change_s) {
         preconditionOnWriterQueue()
         guard let client else { return }
+        let paneID = TmuxPaneID(change.pane_id)
+        trackRenderHold(of: paneID, held: change.render_hold, generation: change.render_hold_generation)
 
         if retainedPaneIDs.insert(paneID).inserted {
             var terminal: ghostty_terminal_t?
@@ -563,6 +621,10 @@ final class TmuxSessionController: @unchecked Sendable {
             return
         }
 
+        paneTerminalChanged(paneID, renderHold: change.render_hold, generation: change.render_hold_generation)
+    }
+
+    private func paneTerminalChanged(_ paneID: TmuxPaneID, renderHold: Bool, generation: UInt64) {
         if let surface = surfacesByPaneID[paneID] {
             let result = ghostty_terminal_surface_terminal_changed(surface.value)
             if result != GHOSTTY_TERMINAL_SURFACE_RESULT_OK {
@@ -573,12 +635,119 @@ final class TmuxSessionController: @unchecked Sendable {
         }
 
         if activePaneID(in: topology) == paneID {
-            DispatchQueue.main.async { self.callbacks.onActivePaneChanged(paneID) }
+            DispatchQueue.main.async { self.callbacks.onActivePaneChanged(paneID, renderHold, generation) }
         }
+    }
+
+    // MARK: Render holds
+
+    /// A hold times out a fixed time after it begins; a hold seen to end needs nothing.
+    private func trackRenderHold(of paneID: TmuxPaneID, held: Bool, generation: UInt64) {
+        guard held else {
+            renderHolds.removeValue(forKey: paneID)
+            return
+        }
+        guard renderHolds[paneID]?.generation != generation else { return }
+        renderHolds[paneID] = RenderHold(generation: generation, deadline: .now() + renderHoldTimeout)
+        if renderHoldTimer == nil { scheduleRenderHoldTimer() }
+    }
+
+    /// One timer for the earliest deadline. A hold that begins again only moves its own deadline, so a program that
+    /// draws every frame inside a hold wakes this at most once per timeout.
+    private func scheduleRenderHoldTimer() {
+        guard let earliest = renderHolds.values.map(\.deadline).min() else {
+            renderHoldTimer?.cancel()
+            renderHoldTimer = nil
+            return
+        }
+        let timer = renderHoldTimer ?? {
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.setEventHandler { [weak self] in self?.endExpiredRenderHolds() }
+            timer.activate()
+            renderHoldTimer = timer
+            return timer
+        }()
+        timer.schedule(deadline: earliest, leeway: .milliseconds(50))
+    }
+
+    private func endExpiredRenderHolds() {
+        preconditionOnWriterQueue()
+        guard let client, !shuttingDown else { return }
+        let now = DispatchTime.now()
+        let expired = renderHolds.filter { $0.value.deadline <= now }.map(\.key)
+        for paneID in expired {
+            guard let hold = renderHolds.removeValue(forKey: paneID),
+                  ghostty_tmux_client_end_render_hold(client, paneID.rawValue) == GHOSTTY_TMUX_RESULT_OK
+            else { continue }
+            paneTerminalChanged(paneID, renderHold: false, generation: hold.generation)
+        }
+        scheduleRenderHoldTimer()
+    }
+
+    static func paneTargetQuery(_ target: String) -> String? {
+        guard !target.isEmpty,
+              !target.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return nil }
+        let literal = target.replacingOccurrences(of: "'", with: "'\\''")
+        // list-panes rejects missing targets; newer display-message versions
+        // can silently fall back to the current pane for an invalid -t.
+        return "list-panes -t '\(literal)' -F '#{session_name}\t#{window_id}\t#{pane_id}\t#{pane_index}\t#{pane_active}'"
+    }
+
+    func requestResolvePaneTarget(
+        _ target: String,
+        completion: @escaping @Sendable (TmuxResolvedPaneTarget?) -> Void
+    ) {
+        guard let command = Self.paneTargetQuery(target) else {
+            completion(nil)
+            return
+        }
+        requestStringQuery(command: command) { reply in
+            completion(reply.flatMap { TmuxResolvedPaneTarget.resolve(reply: $0, target: target) })
+        }
+    }
+
+    private func requestStringQuery(
+        command: String,
+        completion: @escaping @Sendable (String?) -> Void
+    ) {
+        queue.async { [self] in
+            guard let client, outboundSink != nil, !shuttingDown else {
+                completion(nil)
+                return
+            }
+            let (result, token) = enqueueCommandTokenOnWriter(command, client: client)
+            guard result == GHOSTTY_TMUX_RESULT_OK else {
+                completion(nil)
+                return
+            }
+            requestsByToken[token] = .stringQuery(completion)
+            _ = drainOutbound()
+        }
+    }
+
+    private func failOutstandingStringQueries() {
+        let completions = requestsByToken.values.compactMap { request -> (@Sendable (String?) -> Void)? in
+            guard case .stringQuery(let completion) = request else { return nil }
+            return completion
+        }
+        requestsByToken = requestsByToken.filter {
+            guard case .stringQuery = $0.value else { return true }
+            return false
+        }
+        completions.forEach { $0(nil) }
+    }
+
+    private func endRenderHoldTracking() {
+        renderHolds.removeAll()
+        renderHoldTimer?.cancel()
+        renderHoldTimer = nil
     }
 
     private func handleCommandCompletion(_ completion: ghostty_tmux_command_completion_s) {
         preconditionOnWriterQueue()
+        if let windowID = zoomsInFlight.first(where: { $0.value.lastToken == completion.token })?.key {
+            zoomsInFlight.removeValue(forKey: windowID)
+        }
         guard let outstanding = requestsByToken.removeValue(forKey: completion.token) else { return }
         switch outstanding {
         case .viewportClaim:
@@ -595,59 +764,35 @@ final class TmuxSessionController: @unchecked Sendable {
         case .paneCurrentDirectory(let completionHandler):
             completionHandler(paneCurrentDirectoryResult(for: completion))
             return
-        case .zoomMarks(let completionHandler):
-            guard completion.status == GHOSTTY_TMUX_COMMAND_SUCCESS, let zoomOwner else {
-                completionHandler([])
-                return
-            }
-            completionHandler(zoomOwner.marks(fromQueryReply: decodeTmuxString(completion.body)))
-            return
         case .stringQuery(let completionHandler):
             completionHandler(completion.status == GHOSTTY_TMUX_COMMAND_SUCCESS
                 ? decodeTmuxString(completion.body) : nil)
             return
-        case .windowOrder:
-            guard completion.status == GHOSTTY_TMUX_COMMAND_SUCCESS else {
-                reportRequestFailure(.reorderWindow)
-                return
-            }
-            let lines = decodeTmuxString(completion.body).split(whereSeparator: \.isNewline)
-            let ids = lines.compactMap { line -> TmuxWindowID? in
-                guard line.first == "@", let id = UInt64(line.dropFirst()) else { return nil }
-                return TmuxWindowID(id)
-            }
-            guard ids.count == lines.count, Set(ids).count == ids.count else {
-                reportRequestFailure(.reorderWindow)
-                return
-            }
-            windowOrder = ids
-            if let previous = topology {
-                let snapshot = TopologySnapshot(sessionName: previous.sessionName,
-                    windows: orderedWindows(previous.windows), panes: previous.panes.map { pane in
-                        // Native hydration completes with a terminal handoff,
-                        // without another topology event. Preserve that live
-                        // boundary when publishing a change to window order.
-                        PaneInfo(id: pane.id, windowID: pane.windowID, x: pane.x, y: pane.y,
-                            width: pane.width, height: pane.height, currentCommand: pane.currentCommand,
-                            currentPath: pane.currentPath,
-                            phase: retainedPaneIDs.contains(pane.id) ? .live : pane.phase)
-                    },
-                    activeWindowID: previous.activeWindowID)
-                topology = snapshot
-                topologyRevision &+= 1
-                clearSatisfiedMutationBarrier()
-                if snapshot != previous {
-                    DispatchQueue.main.async { self.callbacks.onTopology(snapshot) }
-                }
-                admitDeferredMutationsIfPossible()
+        case .zoomMarks:
+            adoptZoomMarks(from: completion)
+            return
+        case .zoomReadback(let windowID):
+            guard completion.status == GHOSTTY_TMUX_COMMAND_SUCCESS,
+                  let mark = zoomOwner?.marks(fromQueryReply: decodeTmuxString(completion.body))
+                      .first(where: { $0.windowID == windowID })
+            else { return }
+            if mark.isOwn, mark.zoomed {
+                ownedZoomWindowIDs.insert(windowID)
+            } else {
+                ownedZoomWindowIDs.remove(windowID)
             }
             return
-        case .action(let request, let topologyRevisionAtSubmission, let onSuccess):
+        case .unsettledAction(let request):
+            if completion.status != GHOSTTY_TMUX_COMMAND_SUCCESS,
+               completion.status != GHOSTTY_TMUX_COMMAND_SKIPPED {
+                reportRequestFailure(request)
+            }
+            return
+        case .action(let request, let topologyRevisionAtSubmission):
             handleActionCompletion(
                 completion,
                 request: request,
-                topologyRevisionAtSubmission: topologyRevisionAtSubmission,
-                onSuccess: onSuccess
+                topologyRevisionAtSubmission: topologyRevisionAtSubmission
             )
         }
     }
@@ -655,8 +800,7 @@ final class TmuxSessionController: @unchecked Sendable {
     private func handleActionCompletion(
         _ completion: ghostty_tmux_command_completion_s,
         request: Request,
-        topologyRevisionAtSubmission: UInt64,
-        onSuccess: (@Sendable () -> Void)?
+        topologyRevisionAtSubmission: UInt64
     ) {
         preconditionOnWriterQueue()
         switch completion.status {
@@ -667,7 +811,6 @@ final class TmuxSessionController: @unchecked Sendable {
                     topologyRevisionAtSubmission
                 )
             }
-            onSuccess?()
         case GHOSTTY_TMUX_COMMAND_SKIPPED:
             break
         case GHOSTTY_TMUX_COMMAND_ERROR_BLOCK:
@@ -678,6 +821,42 @@ final class TmuxSessionController: @unchecked Sendable {
         }
         clearSatisfiedMutationBarrier()
         admitDeferredMutationsIfPossible()
+    }
+
+    /// The attach's reading of every window's zoom and mark, newer than every
+    /// readback before it: the zooms still marked as this owner's are Remux's,
+    /// and marks whose zoom is gone are forgotten. Bookkeeping only, so a
+    /// failed query or forget reports nothing.
+    private func adoptZoomMarks(from completion: ghostty_tmux_command_completion_s) {
+        guard completion.status == GHOSTTY_TMUX_COMMAND_SUCCESS,
+              let zoomOwner,
+              let client,
+              outboundSink != nil,
+              !shuttingDown
+        else { return }
+        let marks = zoomOwner.marks(fromQueryReply: decodeTmuxString(completion.body)).filter(\.isOwn)
+        ownedZoomWindowIDs = Set(marks.filter(\.zoomed).map(\.windowID))
+        for mark in marks where !mark.zoomed {
+            let (result, _) = enqueueCommandTokenOnWriter(
+                zoomOwner.forgetCommand(windowID: mark.windowID),
+                client: client
+            )
+            guard result == GHOSTTY_TMUX_RESULT_OK else {
+                failClientIfUnusable(result)
+                return
+            }
+        }
+    }
+
+    private func admitZoomMarksQuery() {
+        preconditionOnWriterQueue()
+        guard zoomOwner != nil, let client, outboundSink != nil, !shuttingDown else { return }
+        let (result, token) = enqueueCommandTokenOnWriter(TmuxZoomOwner.marksQuery, client: client)
+        guard result == GHOSTTY_TMUX_RESULT_OK else {
+            failClientIfUnusable(result)
+            return
+        }
+        requestsByToken[token] = .zoomMarks
     }
 
     // MARK: Renderer registration and lifetime fence
@@ -758,77 +937,70 @@ final class TmuxSessionController: @unchecked Sendable {
         _ bytes: Data,
         completion: @escaping @Sendable (Bool) -> Void
     ) -> Bool {
-        sendTrackedInput(
-            paneID: paneID,
-            bytes,
-            transport: .exact,
-            completion: completion
-        )
-    }
-
-    func sendTrackedLiteralInput(
-        paneID: TmuxPaneID,
-        _ bytes: Data,
-        completion: @escaping @Sendable (Bool) -> Void
-    ) -> Bool {
-        sendTrackedInput(
-            paneID: paneID,
-            bytes,
-            transport: .literal,
-            completion: completion
-        )
-    }
-
-    private enum TrackedInputTransport {
-        case exact
-        case literal
-    }
-
-    private func sendTrackedInput(
-        paneID: TmuxPaneID,
-        _ bytes: Data,
-        transport: TrackedInputTransport,
-        completion: @escaping @Sendable (Bool) -> Void
-    ) -> Bool {
         guard !bytes.isEmpty else { return false }
         queue.async { [self, bytes] in
-            guard let client, outboundSink != nil, !shuttingDown else {
-                reportRequestFailure(.sendInput)
-                completion(false)
-                return
-            }
-            _ = admitActiveViewportClaimIfNeeded()
-            var token: UInt64 = 0
-            let result = bytes.withUnsafeBytes { buffer in
-                let pointer = buffer.bindMemory(to: UInt8.self).baseAddress
-                return switch transport {
-                case .exact:
+            admitTrackedInputOnWriter(completion: completion) { client, token in
+                bytes.withUnsafeBytes { buffer in
                     ghostty_tmux_client_send_pane_input_tracked(
                         client,
                         paneID.rawValue,
-                        pointer,
+                        buffer.bindMemory(to: UInt8.self).baseAddress,
                         buffer.count,
-                        &token
-                    )
-                case .literal:
-                    ghostty_tmux_client_send_pane_literal_input_tracked(
-                        client,
-                        paneID.rawValue,
-                        pointer,
-                        buffer.count,
-                        &token
+                        token
                     )
                 }
             }
-            guard result == GHOSTTY_TMUX_RESULT_OK else {
-                reportImmediateFailure(result, request: .sendInput)
-                completion(false)
-                return
-            }
-            requestsByToken[token] = .trackedInput(completion)
-            _ = drainOutbound()
         }
         return true
+    }
+
+    /// Pastes text into a pane the way tmux pastes a buffer: tmux, which
+    /// knows the pane's modes, wraps it in a bracketed paste when the pane's
+    /// program asked for one. Completes once tmux has written the text to
+    /// the pane (or the session can no longer do so).
+    func sendPaste(
+        paneID: TmuxPaneID,
+        _ text: String,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) -> Bool {
+        guard !text.isEmpty else { return false }
+        queue.async { [self] in
+            admitTrackedInputOnWriter(completion: completion) { client, token in
+                var text = text
+                return text.withUTF8 { buffer in
+                    ghostty_tmux_client_paste_pane(
+                        client,
+                        paneID.rawValue,
+                        buffer.baseAddress,
+                        buffer.count,
+                        token
+                    )
+                }
+            }
+        }
+        return true
+    }
+
+    private func admitTrackedInputOnWriter(
+        completion: @escaping @Sendable (Bool) -> Void,
+        _ admit: (ghostty_tmux_client_t, UnsafeMutablePointer<UInt64>) -> ghostty_tmux_result_e
+    ) {
+        preconditionOnWriterQueue()
+        guard let client, outboundSink != nil, !shuttingDown else {
+            reportRequestFailure(.sendInput)
+            completion(false)
+            return
+        }
+        _ = admitActiveViewportClaimIfNeeded()
+        var token: UInt64 = 0
+        let result = admit(client, &token)
+        guard result == GHOSTTY_TMUX_RESULT_OK else {
+            reportImmediateFailure(result, request: .sendInput)
+            completion(false)
+            return
+        }
+        requestsByToken[token] = .trackedInput(completion)
+        _ = drainOutbound()
     }
 
     func setClientSize(
@@ -849,10 +1021,7 @@ final class TmuxSessionController: @unchecked Sendable {
             }
             var admittedWork = false
             if clientSize != nextSize {
-                guard admitCommandOnWriter(
-                    command: "refresh-client -C \(cols)x\(rows)",
-                    request: .setClientSize
-                ) else { return }
+                guard admitClientSizeOnWriter(nextSize) else { return }
                 clientSize = nextSize
                 admittedWork = true
             }
@@ -863,110 +1032,87 @@ final class TmuxSessionController: @unchecked Sendable {
         }
     }
 
+    /// Sizes one window for the software keyboard (tmux 3.3+), or gives the window its size back (nil). GhosttyKit
+    /// clears a size on another window in the same write, and while a resize is in flight keeps only the newest.
+    /// `unsupported` runs when tmux is older than 3.3. GhosttyKit refuses nothing else once the session shows a
+    /// topology, and tmux refusing a size isn't reported.
+    func setKeyboardWindowSize(
+        _ size: (windowID: TmuxWindowID, cols: UInt16, rows: UInt16)?,
+        unsupported: @escaping @Sendable () -> Void
+    ) {
+        queue.async { [self] in
+            guard let client, !shuttingDown else { return }
+            let result = if let size {
+                ghostty_tmux_client_set_window_size(client, size.windowID.rawValue, size.cols, size.rows)
+            } else {
+                ghostty_tmux_client_clear_window_size(client)
+            }
+            switch result {
+            case GHOSTTY_TMUX_RESULT_OK:
+                if let size { keyboardWindowSize = size }
+                keyboardSizeAsked = size != nil
+                _ = drainOutbound()
+            case GHOSTTY_TMUX_RESULT_UNSUPPORTED:
+                DispatchQueue.main.async(execute: unsupported)
+            default:
+                break
+            }
+        }
+    }
+
     func requestNewWindow() {
         queue.async { [self] in
             _ = admitActiveViewportClaimIfNeeded()
-            enqueueOnWriter(command: "new-window", request: .newWindow, onSuccess: nil)
+            enqueueOnWriter(command: "new-window", request: .newWindow)
         }
     }
 
-    static func windowRenameCommand(windowID: TmuxWindowID, name: String) -> String? {
-        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty,
-              !name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return nil }
-        // rename-window expands formats even in a quoted argument. Escape #
-        // as well as tmux's single-quoted command syntax to keep names literal.
-        let literal = name.replacingOccurrences(of: "#", with: "##")
-            .replacingOccurrences(of: "'", with: "'\\''")
-        return "rename-window -t @\(windowID.rawValue) -- '\(literal)'"
-    }
-
-    func requestRenameWindow(windowID: TmuxWindowID, name: String) {
-        queue.async { [self] in
-            guard topology?.windows.contains(where: { $0.id == windowID }) == true,
-                  let command = Self.windowRenameCommand(windowID: windowID, name: name) else {
-                reportRequestFailure(.renameWindow)
-                return
-            }
-            enqueueOnWriter(command: command, request: .renameWindow, onSuccess: nil)
-        }
-    }
-
-    func requestMoveWindow(windowID: TmuxWindowID, targetWindowID: TmuxWindowID) {
-        queue.async { [self] in
-            guard windowID != targetWindowID else { return }
-            guard let topology,
-                  let sourceIndex = topology.windows.firstIndex(where: { $0.id == windowID }),
-                  let targetIndex = topology.windows.firstIndex(where: { $0.id == targetWindowID }),
-                  let activeWindowID = topology.activeWindowID else {
-                reportRequestFailure(.reorderWindow)
-                return
-            }
-            // Adjacent swaps insert at the destination while preserving index
-            // gaps and supporting tmux 3.1 (which has no move-window -b).
-            let neighbours = sourceIndex < targetIndex
-                ? Array(topology.windows[(sourceIndex + 1)...targetIndex])
-                : Array(topology.windows[targetIndex..<sourceIndex].reversed())
-            var commands = neighbours.map {
-                "swap-window -d -s @\(windowID.rawValue) -t @\($0.id.rawValue)"
-            }
-            // Swapping indices can change the selected identity, even with -d.
-            commands.append("select-window -t @\(activeWindowID.rawValue)")
-            enqueueGroupOnWriter(commands: commands, request: .reorderWindow)
-            refreshWindowOrderOnWriter()
-        }
-    }
-
-    func requestRefreshWindowOrder() {
-        queue.async { [self] in refreshWindowOrderOnWriter() }
-    }
-
-    private func refreshWindowOrderOnWriter() {
-        guard let client, outboundSink != nil, !shuttingDown else { return }
-        let (result, token) = enqueueCommandTokenOnWriter("list-windows -F '#{window_id}'", client: client)
-        guard result == GHOSTTY_TMUX_RESULT_OK else { return }
-        requestsByToken[token] = .windowOrder
-        _ = drainOutbound()
-    }
-
-    private func orderedWindows(_ windows: [WindowInfo]) -> [WindowInfo] {
-        let byID = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0) })
-        let orderedIDs = Set(windowOrder)
-        return windowOrder.compactMap { byID[$0] } + windows.filter { !orderedIDs.contains($0.id) }
-    }
-
-    func requestSplit(
-        paneID: TmuxPaneID,
-        direction: SplitDirection,
-        zoom: Bool,
-        onZoomCreated: (@Sendable () -> Void)? = nil
-    ) {
+    /// A split of a zoomed window keeps it zoomed, on the new pane; with the
+    /// multi-pane zoom default on, a split of a window's only pane zooms the
+    /// new pane. tmux 3.1 has no `split-window -Z`, so the zoom follows the
+    /// split in the same command line.
+    func requestSplit(paneID: TmuxPaneID, direction: SplitDirection) {
         let flags = switch direction {
         case .left: "-h -b"
         case .right: "-h"
         case .up: "-v -b"
         case .down: "-v"
         }
-        let zoomFlag = zoom ? " -Z" : ""
         queue.async { [self] in
             _ = admitActiveViewportClaimIfNeeded()
-            let split = "split-window \(flags)\(zoomFlag) -t %\(paneID.rawValue)"
-            guard zoom,
-                  let zoomOwner,
-                  let window = window(containing: paneID),
-                  !window.zoomed
+            let split = "split-window \(flags) -t %\(paneID.rawValue)"
+            guard let window = window(containing: paneID),
+                  let form = splitZoomForm(splitting: paneID, of: window)
             else {
-                enqueueOnWriter(command: split, request: .splitPane, onSuccess: onZoomCreated)
+                enqueueOnWriter(command: split, request: .splitPane)
                 return
             }
-            // This split creates the window's zoom, so it is Remux's.
-            submitCommandGroupOnWriter(
-                commands: [split, zoomOwner.markIfZoomedCommand(windowID: window.id)],
+            if form == .creatingZoom {
+                // The split applies the default to the window it makes multi-pane.
+                zoomDefault?.recordWindowChoice(window.id)
+            }
+            // Only the split is the user's request; once it succeeds, what
+            // follows it is Remux's to finish.
+            guard admitZoomGroup(
+                zoomCommands.split(split, windowID: window.id, form: form),
                 request: .splitPane,
-                onFirstSuccess: onZoomCreated,
-                drainOutbound: true
-            )
+                completion: { index in
+                    index == 0 ? .action(.splitPane, topologyRevisionAtSubmission: topologyRevision) : nil
+                }
+            ) else { return }
+            _ = drainOutbound()
         }
+    }
+
+    private func splitZoomForm(
+        splitting paneID: TmuxPaneID,
+        of window: WindowInfo
+    ) -> TmuxZoomCommands.SplitForm? {
+        if zoomAfterSentLines(of: window) { return .keepingZoom }
+        let splitsOnlyPane = topology?.panes.contains {
+            $0.windowID == window.id && $0.id != paneID
+        } == false
+        return splitsOnlyPane && zoomDefault?.isEnabled == true ? .creatingZoom : nil
     }
 
     func requestClosePane(paneID: TmuxPaneID) {
@@ -994,162 +1140,49 @@ final class TmuxSessionController: @unchecked Sendable {
         }
     }
 
-    func requestSetPaneZoomed(
-        paneID: TmuxPaneID,
-        zoomed: Bool,
-        onZoomSubmitted: @escaping @Sendable (TmuxWindowID) -> Void = { _ in }
-    ) {
+    /// The user's own zoom choice; the multi-pane zoom default then leaves the
+    /// pane's window alone.
+    func requestSetPaneZoomed(paneID: TmuxPaneID, zoomed: Bool) {
         queue.async { [self] in
-            submitNavigation(.zoom(
-                paneID,
-                desired: zoomed,
-                onZoomSubmitted: onZoomSubmitted
-            ))
-        }
-    }
-
-    func requestSetWindowsZoomed(
-        windowIDs: [TmuxWindowID],
-        zoomed: Bool,
-        onZoomSubmitted: @escaping @Sendable ([TmuxWindowID]) -> Void = { _ in }
-    ) {
-        queue.async { [self] in
-            submitWindowZoom(WindowZoomIntent(
-                windowIDs: windowIDs,
-                change: zoomed ? .zoom : .unzoom,
-                onZoomSubmitted: onZoomSubmitted
-            ))
-        }
-    }
-
-    /// Ends Remux's ownership of these windows' zoom: unzooms the ones still
-    /// zoomed and clears this owner's marks.
-    func requestReleaseZoom(windowIDs: [TmuxWindowID]) {
-        queue.async { [self] in
-            submitWindowZoom(WindowZoomIntent(
-                windowIDs: windowIDs,
-                change: .release,
-                onZoomSubmitted: { _ in }
-            ))
-        }
-    }
-
-    /// Reads every window's zoom and whether this owner marked it. Completes
-    /// with no marks when the client has no owner or the query fails.
-    func requestZoomMarks(completion: @escaping @Sendable ([TmuxZoomMark]) -> Void) {
-        queue.async { [self] in
-            guard zoomOwner != nil,
-                  let client,
-                  outboundSink != nil,
-                  !shuttingDown
-            else {
-                completion([])
-                return
+            if let window = window(containing: paneID) {
+                zoomDefault?.recordWindowChoice(window.id)
             }
-            let (result, token) = enqueueCommandTokenOnWriter(TmuxZoomOwner.marksQuery, client: client)
-            guard result == GHOSTTY_TMUX_RESULT_OK else {
-                completion([])
-                return
-            }
-            requestsByToken[token] = .zoomMarks(completion)
-            _ = drainOutbound()
+            submitNavigation(.zoom(paneID, desired: zoomed))
         }
     }
 
-    /// Clears this owner's marks without touching the windows' zoom: the zoom
-    /// Remux made is gone or now belongs to someone else.
-    func requestForgetZoomMarks(windowIDs: [TmuxWindowID]) {
+    /// Whether each multi-pane window is zoomed (or, off, unzoomed) by
+    /// default, once per window, as topologies arrive. The client applies no
+    /// default until this is first called.
+    func setZoomMultipaneWindowsByDefault(_ enabled: Bool) {
         queue.async { [self] in
-            guard let zoomOwner, !windowIDs.isEmpty, let client, outboundSink != nil, !shuttingDown else {
-                return
-            }
-            for windowID in windowIDs {
-                // Bookkeeping only: its reply is not tracked.
-                _ = enqueueCommandTokenOnWriter(zoomOwner.clearMarkCommand(windowID: windowID), client: client)
+            if zoomDefault == nil {
+                zoomDefault = TmuxMultipaneZoomDefaultPolicy(isEnabled: enabled)
+                applyZoomDefault(afterSettingChange: false)
+            } else if zoomDefault?.setEnabled(enabled) == true {
+                applyZoomDefault(afterSettingChange: true)
             }
             _ = drainOutbound()
         }
     }
 
-    func requestWindowTapKeyboardSettings(
-        completion: @escaping @Sendable ([TmuxWindowID: WindowTapKeyboardBehavior]?) -> Void
-    ) {
-        requestStringQuery(command: TmuxWindowTapKeyboard.query) { reply in
-            completion(reply.map { TmuxWindowTapKeyboard.settings(from: $0) })
-        }
-    }
-
-    static func paneTargetQuery(_ target: String) -> String? {
-        guard !target.isEmpty,
-              !target.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return nil }
-        let literal = target.replacingOccurrences(of: "'", with: "'\\''")
-        // list-panes rejects missing targets; newer display-message versions
-        // can silently fall back to the current pane for an invalid -t.
-        return "list-panes -t '\(literal)' -F '#{session_name}\t#{window_id}\t#{pane_id}\t#{pane_index}\t#{pane_active}'"
-    }
-
-    func requestResolvePaneTarget(
-        _ target: String,
-        completion: @escaping @Sendable (TmuxResolvedPaneTarget?) -> Void
-    ) {
-        guard let command = Self.paneTargetQuery(target) else {
-            completion(nil)
-            return
-        }
-        requestStringQuery(command: command) { reply in
-            completion(reply.flatMap { TmuxResolvedPaneTarget.resolve(reply: $0, target: target) })
-        }
-    }
-
-    func requestSetWindowTapKeyboard(
-        windowID: TmuxWindowID,
-        behavior: WindowTapKeyboardBehavior,
-        completion: @escaping @Sendable (Bool) -> Void
-    ) {
-        requestStringQuery(
-            command: TmuxWindowTapKeyboard.command(windowID: windowID, behavior: behavior)
-        ) { reply in completion(reply != nil) }
-    }
-
-    private func requestStringQuery(
-        command: String,
-        completion: @escaping @Sendable (String?) -> Void
-    ) {
+    /// The session is ending: ends the multi-pane zoom default, so no later
+    /// topology zooms a window, and unzooms each window whose zoom is Remux's
+    /// or may become so by a command line tmux runs ahead of this release.
+    func requestReleaseZoom() {
         queue.async { [self] in
-            guard let client, outboundSink != nil, !shuttingDown else {
-                completion(nil)
-                return
+            zoomDefault = nil
+            let claimingWindowIDs = zoomsInFlight.filter { windowID, zoom in
+                zoom.mayClaim && topology?.windows.contains(where: { $0.id == windowID }) == true
+            }.keys
+            for windowID in ownedZoomWindowIDs.union(claimingWindowIDs).sorted(by: { $0.rawValue < $1.rawValue }) {
+                _ = admitZoomGroup(
+                    zoomCommands.ensureUnzoomed(windowID: windowID),
+                    request: .zoomPane,
+                    completion: { _ in .unsettledAction(.zoomPane) }
+                )
             }
-            let (result, token) = enqueueCommandTokenOnWriter(command, client: client)
-            guard result == GHOSTTY_TMUX_RESULT_OK else {
-                completion(nil)
-                return
-            }
-            requestsByToken[token] = .stringQuery(completion)
             _ = drainOutbound()
-        }
-    }
-
-    private func failOutstandingStringQueries() {
-        let completions = requestsByToken.values.compactMap { request -> (@Sendable (String?) -> Void)? in
-            guard case .stringQuery(let completion) = request else { return nil }
-            return completion
-        }
-        requestsByToken = requestsByToken.filter {
-            guard case .stringQuery = $0.value else { return true }
-            return false
-        }
-        completions.forEach { $0(nil) }
-    }
-
-    func requestCopyMode(paneID: TmuxPaneID) {
-        queue.async { [self] in
-            _ = admitActiveViewportClaimIfNeeded()
-            enqueueOnWriter(
-                command: "copy-mode -t %\(paneID.rawValue)",
-                request: .copyMode,
-                onSuccess: nil
-            )
         }
     }
 
@@ -1210,19 +1243,28 @@ final class TmuxSessionController: @unchecked Sendable {
         evaluateNavigation(intent, drainOutbound: true)
     }
 
-    private func submitWindowZoom(_ intent: WindowZoomIntent) {
+    /// Submits the zoom changes the multi-pane zoom default asks of the
+    /// current topology's windows, one command line per window. They change
+    /// no window's panes or selection, so navigation doesn't wait for them.
+    private func applyZoomDefault(afterSettingChange: Bool) {
         preconditionOnWriterQueue()
-        guard !awaitingTopologyMutationSettlement else {
-            deferredWindowZoomIntent = intent
-            return
+        guard let topology,
+              let windowIDs = zoomDefault?.windowIDsNeedingChange(
+                  in: topology,
+                  zoomingWindowIDs: Set(zoomsInFlight.keys),
+                  afterSettingChange: afterSettingChange
+              ),
+              let zoomsWindows = zoomDefault?.isEnabled
+        else { return }
+        for windowID in windowIDs {
+            _ = admitZoomGroup(
+                zoomsWindows
+                    ? zoomCommands.ensureZoomed(windowID: windowID)
+                    : zoomCommands.ensureUnzoomed(windowID: windowID),
+                request: .zoomPane,
+                completion: { _ in .unsettledAction(.zoomPane) }
+            )
         }
-        deferredWindowZoomIntent = nil
-        enqueueWindowsZoom(
-            intent.windowIDs,
-            change: intent.change,
-            onZoomSubmitted: intent.onZoomSubmitted,
-            drainOutbound: true
-        )
     }
 
     private func clearSatisfiedMutationBarrier() {
@@ -1243,16 +1285,6 @@ final class TmuxSessionController: @unchecked Sendable {
     private func admitDeferredMutationsIfPossible() {
         preconditionOnWriterQueue()
         guard !awaitingTopologyMutationSettlement else { return }
-        if let deferredWindowZoomIntent {
-            self.deferredWindowZoomIntent = nil
-            enqueueWindowsZoom(
-                deferredWindowZoomIntent.windowIDs,
-                change: deferredWindowZoomIntent.change,
-                onZoomSubmitted: deferredWindowZoomIntent.onZoomSubmitted,
-                drainOutbound: false
-            )
-            guard !awaitingTopologyMutationSettlement else { return }
-        }
         guard let deferredNavigationIntent else { return }
         self.deferredNavigationIntent = nil
         // Native command admission is callback-safe. Outbound consume is not;
@@ -1276,11 +1308,10 @@ final class TmuxSessionController: @unchecked Sendable {
                 preferredPaneID: preferredPaneID,
                 drainOutbound: drainOutbound
             )
-        case .zoom(let paneID, let desired, let onZoomSubmitted):
+        case .zoom(let paneID, let desired):
             enqueueSetPaneZoomed(
                 paneID,
                 desired: desired,
-                onZoomSubmitted: onZoomSubmitted,
                 drainOutbound: drainOutbound
             )
         }
@@ -1296,7 +1327,6 @@ final class TmuxSessionController: @unchecked Sendable {
     private func enqueueSetPaneZoomed(
         _ paneID: TmuxPaneID,
         desired: Bool,
-        onZoomSubmitted: @Sendable (TmuxWindowID) -> Void,
         drainOutbound: Bool
     ) {
         guard let topology,
@@ -1310,62 +1340,21 @@ final class TmuxSessionController: @unchecked Sendable {
         let hasSibling = topology.panes.contains {
             $0.windowID == window.id && $0.id != paneID
         }
-        guard (!desired || hasSibling), window.zoomed != desired else {
+        // While a zoom command line for the window is unanswered, the topology
+        // isn't the zoom tmux will have when this one runs.
+        let matches = window.zoomed == desired && zoomsInFlight[window.id] == nil
+        guard (!desired || hasSibling), !matches else {
             if claimedViewport, drainOutbound { _ = self.drainOutbound() }
             return
         }
-        var commands = ["resize-pane -Z -t %\(paneID.rawValue)"]
-        if desired, let zoomOwner {
-            commands.append(zoomOwner.markIfZoomedCommand(windowID: window.id))
-        }
-        guard admitCommandGroupOnWriter(commands: commands, request: .zoomPane) else { return }
-        if desired { onZoomSubmitted(window.id) }
-        if drainOutbound { _ = self.drainOutbound() }
-    }
-
-    private func enqueueWindowsZoom(
-        _ windowIDs: [TmuxWindowID],
-        change: WindowZoomIntent.Change,
-        onZoomSubmitted: @Sendable ([TmuxWindowID]) -> Void,
-        drainOutbound: Bool
-    ) {
-        guard let topology else {
-            reportRequestFailure(.zoomPane)
-            return
-        }
-        let targets = windowIDs.compactMap { windowID -> (TmuxWindowID, [String])? in
-            guard let window = topology.windows.first(where: { $0.id == windowID }) else {
-                return nil
-            }
-            switch change {
-            case .zoom:
-                guard !window.zoomed,
-                      let paneID = window.activePaneID,
-                      topology.panes.contains(where: { $0.windowID == windowID && $0.id != paneID })
-                else { return nil }
-                var commands = ["resize-pane -Z -t %\(paneID.rawValue)"]
-                if let zoomOwner {
-                    commands.append(zoomOwner.markIfZoomedCommand(windowID: windowID))
-                }
-                return (windowID, commands)
-            case .unzoom:
-                guard window.zoomed else { return nil }
-                return (windowID, ["resize-pane -Z -t @\(windowID.rawValue)"])
-            case .release:
-                var commands = window.zoomed ? ["resize-pane -Z -t @\(windowID.rawValue)"] : []
-                if let zoomOwner {
-                    commands.append(zoomOwner.clearMarkCommand(windowID: windowID))
-                }
-                return commands.isEmpty ? nil : (windowID, commands)
-            }
-        }
-        guard !targets.isEmpty,
-              admitCommandGroupOnWriter(
-                  commands: targets.flatMap(\.1),
-                  request: .zoomPane
-              )
-        else { return }
-        if change == .zoom { onZoomSubmitted(targets.map(\.0)) }
+        let group = desired
+            ? zoomCommands.ensureZoomed(windowID: window.id, paneID: paneID)
+            : zoomCommands.ensureUnzoomed(windowID: window.id)
+        guard admitZoomGroup(
+            group,
+            request: .zoomPane,
+            completion: { _ in .action(.zoomPane, topologyRevisionAtSubmission: topologyRevision) }
+        ) else { return }
         if drainOutbound { _ = self.drainOutbound() }
     }
 
@@ -1384,8 +1373,7 @@ final class TmuxSessionController: @unchecked Sendable {
         }
         _ = admitActiveViewportClaimIfNeeded()
 
-        let windowPanes = topology.panes.filter { $0.windowID == window.id }
-        guard window.zoomed, windowPanes.count > 2 else {
+        guard zoomAfterSentLines(of: window) else {
             submitCommandOnWriter(
                 command: "kill-pane -t %\(paneID.rawValue)",
                 request: .closePane,
@@ -1393,16 +1381,22 @@ final class TmuxSessionController: @unchecked Sendable {
             )
             return
         }
-
-        let commands = [
-            "kill-pane -t %\(paneID.rawValue)",
-            "resize-pane -Z -t @\(window.id.rawValue)",
-        ]
-        submitCommandGroupOnWriter(
-            commands: commands,
+        // tmux unzooms a window to close one of its panes, so the line zooms
+        // it again. Only the kill is the user's request: if it closes the
+        // window, what follows has nothing to act on and fails unseen.
+        let paneCount = topology.panes.lazy.filter { $0.windowID == window.id }.count
+        guard admitZoomGroup(
+            zoomCommands.closePaneOfZoomedWindow(
+                paneID: paneID,
+                windowID: window.id,
+                leavesSeveralPanes: paneCount > 2
+            ),
             request: .closePane,
-            drainOutbound: true
-        )
+            completion: { index in
+                index == 0 ? .action(.closePane, topologyRevisionAtSubmission: topologyRevision) : nil
+            }
+        ) else { return }
+        _ = drainOutbound()
     }
 
     private func enqueueWindowClosure(_ windowID: TmuxWindowID) {
@@ -1447,11 +1441,8 @@ final class TmuxSessionController: @unchecked Sendable {
             if claimedViewport, drainOutbound { _ = self.drainOutbound() }
             return
         }
-        let command = window.zoomed
-            ? "select-pane -Z -t %\(paneID.rawValue)"
-            : "select-pane -t %\(paneID.rawValue)"
         submitCommandOnWriter(
-            command: command,
+            command: Self.selectPaneCommand(paneID),
             request: .selectPane,
             drainOutbound: drainOutbound
         )
@@ -1480,11 +1471,8 @@ final class TmuxSessionController: @unchecked Sendable {
                 if claimedViewport, drainOutbound { _ = self.drainOutbound() }
                 return
             }
-            let command = window.zoomed
-                ? "select-pane -Z -t %\(paneID.rawValue)"
-                : "select-pane -t %\(paneID.rawValue)"
             submitCommandOnWriter(
-                command: command,
+                command: Self.selectPaneCommand(paneID),
                 request: .selectWindow,
                 drainOutbound: drainOutbound
             )
@@ -1501,8 +1489,7 @@ final class TmuxSessionController: @unchecked Sendable {
         let commands = Self.crossWindowSelectionCommands(
             windowID: windowID,
             activePaneID: window.activePaneID,
-            preferredPaneID: preferredPaneID,
-            zoomed: window.zoomed
+            preferredPaneID: preferredPaneID
         )
 
         if commands.count == 1 {
@@ -1522,7 +1509,7 @@ final class TmuxSessionController: @unchecked Sendable {
 
     private var hasOutstandingTopologyMutation: Bool {
         requestsByToken.values.contains {
-            guard case .action(let request, _, _) = $0 else { return false }
+            guard case .action(let request, _) = $0 else { return false }
             return requestMutatesTopology(request)
         }
     }
@@ -1534,6 +1521,8 @@ final class TmuxSessionController: @unchecked Sendable {
         }
     }
 
+    /// The active window has the size this client gives it: the client's own, or the size it asked for the window
+    /// under the software keyboard.
     private var activeViewportMatchesClientSize: Bool {
         guard let clientSize,
               let topology,
@@ -1542,8 +1531,11 @@ final class TmuxSessionController: @unchecked Sendable {
                   $0.id == activeWindowID
               })
         else { return false }
-        return activeWindow.width == clientSize.cols
-            && activeWindow.height == clientSize.rows
+        if let keyboardWindowSize, keyboardWindowSize.windowID == activeWindowID,
+           activeWindow.width == keyboardWindowSize.cols, activeWindow.height == keyboardWindowSize.rows {
+            return true
+        }
+        return activeWindow.width == clientSize.cols && activeWindow.height == clientSize.rows
     }
 
     private var awaitingTopologyMutationSettlement: Bool {
@@ -1553,10 +1545,10 @@ final class TmuxSessionController: @unchecked Sendable {
 
     private func requestMutatesTopology(_ request: Request) -> Bool {
         switch request {
-        case .newWindow, .reorderWindow, .splitPane, .closePane, .closeWindow,
+        case .newWindow, .splitPane, .closePane, .closeWindow,
              .selectWindow, .selectPane, .zoomPane:
             true
-        case .renameWindow, .copyMode, .setClientSize, .sendInput:
+        case .setClientSize, .sendInput:
             false
         }
     }
@@ -1572,17 +1564,13 @@ final class TmuxSessionController: @unchecked Sendable {
         guard let client,
               outboundSink != nil,
               !shuttingDown,
-              let clientSize,
+              clientSize != nil,
               let topology,
               let activeWindowID = topology.activeWindowID,
-              let activeWindow = topology.windows.first(where: {
-                  $0.id == activeWindowID
-              })
+              topology.windows.contains(where: { $0.id == activeWindowID })
         else { return false }
 
-        let viewportMatches = activeWindow.width == clientSize.cols
-            && activeWindow.height == clientSize.rows
-        if viewportMatches {
+        if activeViewportMatchesClientSize {
             viewportClaimAwaitingTopology = false
             if !force { return false }
         }
@@ -1610,53 +1598,35 @@ final class TmuxSessionController: @unchecked Sendable {
     static func crossWindowSelectionCommands(
         windowID: TmuxWindowID,
         activePaneID: TmuxPaneID?,
-        preferredPaneID: TmuxPaneID?,
-        zoomed: Bool
+        preferredPaneID: TmuxPaneID?
     ) -> [String] {
         let selectWindow = "select-window -t @\(windowID.rawValue)"
         guard let preferredPaneID,
               preferredPaneID != activePaneID
         else { return [selectWindow] }
-        return [
-            selectWindow,
-            zoomed
-                ? "select-pane -Z -t %\(preferredPaneID.rawValue)"
-                : "select-pane -t %\(preferredPaneID.rawValue)",
-        ]
+        return [selectWindow, selectPaneCommand(preferredPaneID)]
     }
 
-    private func enqueueOnWriter(
-        command: String,
-        request: Request,
-        onSuccess: (@Sendable () -> Void)?
-    ) {
-        submitCommandOnWriter(
-            command: command,
-            request: request,
-            onSuccess: onSuccess,
-            drainOutbound: true
-        )
+    /// Keeps the window's zoom if it has one, on the selected pane, and
+    /// creates none, whatever zoom an out-of-date topology shows.
+    private static func selectPaneCommand(_ paneID: TmuxPaneID) -> String {
+        "select-pane -Z -t %\(paneID.rawValue)"
+    }
+
+    private func enqueueOnWriter(command: String, request: Request) {
+        submitCommandOnWriter(command: command, request: request, drainOutbound: true)
     }
 
     private func submitCommandOnWriter(
         command: String,
         request: Request,
-        onSuccess: (@Sendable () -> Void)? = nil,
         drainOutbound: Bool
     ) {
-        guard admitCommandOnWriter(
-            command: command,
-            request: request,
-            onSuccess: onSuccess
-        ) else { return }
+        guard admitCommandOnWriter(command: command, request: request) else { return }
         if drainOutbound { _ = self.drainOutbound() }
     }
 
-    private func admitCommandOnWriter(
-        command: String,
-        request: Request,
-        onSuccess: (@Sendable () -> Void)? = nil
-    ) -> Bool {
+    private func admitCommandOnWriter(command: String, request: Request) -> Bool {
         preconditionOnWriterQueue()
         guard let client, outboundSink != nil, !shuttingDown else {
             reportRequestFailure(request)
@@ -1667,11 +1637,27 @@ final class TmuxSessionController: @unchecked Sendable {
             reportImmediateFailure(result, request: request)
             return false
         }
-        requestsByToken[token] = .action(
-            request,
-            topologyRevisionAtSubmission: topologyRevision,
-            onSuccess: onSuccess
+        requestsByToken[token] = .action(request, topologyRevisionAtSubmission: topologyRevision)
+        return true
+    }
+
+    /// The tmux client sends the resize and applies tmux's resize of each
+    /// pane to its terminal when the reply arrives.
+    private func admitClientSizeOnWriter(_ size: ClientSize) -> Bool {
+        preconditionOnWriterQueue()
+        guard let client, outboundSink != nil, !shuttingDown else {
+            reportRequestFailure(.setClientSize)
+            return false
+        }
+        let result = ghostty_tmux_client_set_client_size(
+            client,
+            UInt16(size.cols),
+            UInt16(size.rows)
         )
+        guard result == GHOSTTY_TMUX_RESULT_OK else {
+            reportImmediateFailure(result, request: .setClientSize)
+            return false
+        }
         return true
     }
 
@@ -1738,29 +1724,60 @@ final class TmuxSessionController: @unchecked Sendable {
     private func submitCommandGroupOnWriter(
         commands: [String],
         request: Request,
-        onFirstSuccess: (@Sendable () -> Void)? = nil,
         drainOutbound: Bool
     ) {
+        let completion = OutstandingRequest.action(request, topologyRevisionAtSubmission: topologyRevision)
         guard admitCommandGroupOnWriter(
-            commands: commands,
-            request: request,
-            onFirstSuccess: onFirstSuccess
-        ) else { return }
+            commands.map { (command: $0, completion: completion) },
+            request: request
+        ) != nil else { return }
         if drainOutbound { _ = self.drainOutbound() }
     }
 
-    private func admitCommandGroupOnWriter(
-        commands: [String],
-        request: Request,
-        onFirstSuccess: (@Sendable () -> Void)? = nil
+    /// Admits one command line for a window's zoom. `completion` gives each
+    /// member before the readback what its reply completes, nil for none; the
+    /// readback updates which zooms are Remux's. The window has a zoom in
+    /// flight until tmux answers the line's last member.
+    private func admitZoomGroup(
+        _ group: TmuxZoomCommands.Group,
+        request: Request?,
+        completion: (_ memberIndex: Int) -> OutstandingRequest?
     ) -> Bool {
+        let readbackIndex = group.readsBack ? group.commands.count - 1 : nil
+        let members = group.commands.enumerated().map {
+            index, command -> (command: String, completion: OutstandingRequest?) in
+            (command, index == readbackIndex ? .zoomReadback(group.windowID) : completion(index))
+        }
+        guard let lastToken = admitCommandGroupOnWriter(members, request: request) else { return false }
+        let earlier = zoomsInFlight[group.windowID]
+        zoomsInFlight[group.windowID] = ZoomInFlight(
+            lastToken: lastToken,
+            mayClaim: group.claims || earlier?.mayClaim == true,
+            endsZoomed: group.endsZoomed ?? earlier?.endsZoomed
+        )
+        return true
+    }
+
+    /// The zoom a window has once tmux has run what was already sent for it:
+    /// a split or close decided from the topology alone would undo a zoom
+    /// tmux runs first.
+    private func zoomAfterSentLines(of window: WindowInfo) -> Bool {
+        zoomsInFlight[window.id]?.endsZoomed ?? window.zoomed
+    }
+
+    /// Admits one command line, with what each member's reply completes;
+    /// returns the last member's token. A failure to admit it is `request`'s.
+    private func admitCommandGroupOnWriter(
+        _ members: [(command: String, completion: OutstandingRequest?)],
+        request: Request?
+    ) -> UInt64? {
         preconditionOnWriterQueue()
         guard let client, outboundSink != nil, !shuttingDown else {
-            reportRequestFailure(request)
-            return false
+            if let request { reportRequestFailure(request) }
+            return nil
         }
-        let encoded = commands.map { Array($0.utf8) }
-        var tokens = Array(repeating: UInt64(0), count: commands.count)
+        let encoded = members.map { Array($0.command.utf8) }
+        var tokens = Array(repeating: UInt64(0), count: members.count)
         let result = withBorrowedCommandBytes(encoded, index: 0, bytes: []) { bytes in
             bytes.withUnsafeBufferPointer { commandBuffer in
                 tokens.withUnsafeMutableBufferPointer { tokenBuffer in
@@ -1774,17 +1791,17 @@ final class TmuxSessionController: @unchecked Sendable {
             }
         }
         guard result == GHOSTTY_TMUX_RESULT_OK else {
-            reportImmediateFailure(result, request: request)
-            return false
+            if let request {
+                reportImmediateFailure(result, request: request)
+            } else {
+                failClientIfUnusable(result)
+            }
+            return nil
         }
-        for (index, token) in tokens.enumerated() {
-            requestsByToken[token] = .action(
-                request,
-                topologyRevisionAtSubmission: topologyRevision,
-                onSuccess: index == 0 ? onFirstSuccess : nil
-            )
+        for (member, token) in zip(members, tokens) {
+            if let completion = member.completion { requestsByToken[token] = completion }
         }
-        return true
+        return tokens.last
     }
 
     private func withBorrowedCommandBytes<Result>(
@@ -1820,7 +1837,6 @@ final class TmuxSessionController: @unchecked Sendable {
         failOutstandingTrackedInput()
         failOutstandingStringQueries()
         deferredNavigationIntent = nil
-        deferredWindowZoomIntent = nil
         successfulMutationRequiredAfterRevision = nil
         viewportClaimAwaitingTopology = false
         switch result {
@@ -1839,6 +1855,10 @@ final class TmuxSessionController: @unchecked Sendable {
         preconditionOnWriterQueue()
         guard result != GHOSTTY_TMUX_RESULT_OK else { return }
         reportRequestFailure(request)
+        failClientIfUnusable(result)
+    }
+
+    private func failClientIfUnusable(_ result: ghostty_tmux_result_e) {
         if result == GHOSTTY_TMUX_RESULT_CLIENT_FAILED || result == GHOSTTY_TMUX_RESULT_CLOSED {
             handleClientFailure(result)
         }

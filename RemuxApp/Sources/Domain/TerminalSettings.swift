@@ -106,6 +106,16 @@ enum TerminalTheme: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
 
+    /// Whether the theme is light, as a terminal tells programs its colour scheme.
+    var isLight: Bool {
+        switch self {
+        case .ghosttyDefault, .remuxDark:
+            false
+        case .remuxLight:
+            true
+        }
+    }
+
     /// Neutral separator used by Remux's phone-sized composite. These colors
     /// deliberately have more contrast than Ghostty's desktop split divider
     /// because a one-pixel line otherwise disappears at mobile scale.
@@ -117,146 +127,6 @@ enum TerminalTheme: String, CaseIterable, Codable, Identifiable, Sendable {
             0x3E3F52
         case .remuxLight:
             0xD2D4DC
-        }
-    }
-}
-
-enum TerminalToolbarKey: String, CaseIterable, Codable, Sendable {
-    case control
-    case escape
-    case tab
-    case enter
-    case backspace
-    case delete
-    case arrowUp
-    case arrowDown
-    case arrowLeft
-    case arrowRight
-    case home
-    case end
-    case pageUp
-    case pageDown
-
-    var settingsTitle: String {
-        switch self {
-        case .control:
-            "Control"
-        case .escape:
-            "Escape"
-        case .tab:
-            "Tab"
-        case .enter:
-            "Enter"
-        case .backspace:
-            "Backspace"
-        case .delete:
-            "Delete"
-        case .arrowUp:
-            "Up Arrow"
-        case .arrowDown:
-            "Down Arrow"
-        case .arrowLeft:
-            "Left Arrow"
-        case .arrowRight:
-            "Right Arrow"
-        case .home:
-            "Home"
-        case .end:
-            "End"
-        case .pageUp:
-            "Page Up"
-        case .pageDown:
-            "Page Down"
-        }
-    }
-
-    var toolbarTitle: String {
-        switch self {
-        case .control:
-            "ctrl"
-        case .escape:
-            "esc"
-        case .tab:
-            "tab"
-        case .enter:
-            "enter"
-        case .backspace:
-            "⌫"
-        case .delete:
-            "del"
-        case .arrowUp:
-            "↑"
-        case .arrowDown:
-            "↓"
-        case .arrowLeft:
-            "←"
-        case .arrowRight:
-            "→"
-        case .home:
-            "home"
-        case .end:
-            "end"
-        case .pageUp:
-            "pgup"
-        case .pageDown:
-            "pgdn"
-        }
-    }
-
-    var shortcutKey: ShortcutKey? {
-        guard self != .control else { return nil }
-        return ShortcutKey(rawValue: rawValue)
-    }
-}
-
-struct TerminalToolbarKeys: Equatable, Codable, Sendable {
-    static let `default` = Self(
-        first: .control,
-        second: .escape,
-        third: .tab
-    )
-
-    var first: TerminalToolbarKey
-    var second: TerminalToolbarKey
-    var third: TerminalToolbarKey
-
-    var values: [TerminalToolbarKey] {
-        [first, second, third]
-    }
-
-    var summary: String {
-        values.map(\.settingsTitle).joined(separator: ", ")
-    }
-
-    var compactSummary: String {
-        values.map(\.toolbarTitle).joined(separator: " · ")
-    }
-
-    var containsControl: Bool {
-        values.contains(.control)
-    }
-}
-
-enum WindowTapKeyboardBehavior: String, CaseIterable, Identifiable, Sendable {
-    case useDefault
-    case show
-    case hide
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .useDefault: "Use Default"
-        case .show: "Show on Tap"
-        case .hide: "Keep Hidden"
-        }
-    }
-
-    func showsKeyboard(defaultValue: Bool) -> Bool {
-        switch self {
-        case .useDefault: defaultValue
-        case .show: true
-        case .hide: false
         }
     }
 }
@@ -279,12 +149,15 @@ struct TerminalSettings: Equatable, Codable, Sendable {
     /// or this global preference changes.
     var zoomMultipaneWindowsByDefault: Bool
 
-    /// The three configurable keys shown on the leading side of the terminal
-    /// toolbar. The first key owns the long-press shortcut-palette gesture.
+    /// The configurable key pages shown on the leading side of the terminal
+    /// toolbar. The first key of each page owns the long-press shortcut-palette gesture.
     var toolbarKeys: TerminalToolbarKeys
 
-    /// Terminal taps still focus panes and send mouse clicks when disabled.
-    var showKeyboardOnTerminalTap: Bool
+    /// Vibrate when a program rings the bell, or an agent needs the user or finishes.
+    var vibratesForBellsAndAgents: Bool
+
+    /// Vibrate when the user presses toolbar keys and Remux's buttons.
+    var vibratesForKeysAndButtons: Bool
 
     init(
         fontSize: Float32?,
@@ -292,14 +165,16 @@ struct TerminalSettings: Equatable, Codable, Sendable {
         allowInsecureRSAHostKeys: Bool = false,
         zoomMultipaneWindowsByDefault: Bool = false,
         toolbarKeys: TerminalToolbarKeys = .default,
-        showKeyboardOnTerminalTap: Bool = true
+        vibratesForBellsAndAgents: Bool = true,
+        vibratesForKeysAndButtons: Bool = true
     ) {
         self.fontSize = Self.normalizedFontSize(fontSize)
         self.theme = theme
         self.allowInsecureRSAHostKeys = allowInsecureRSAHostKeys
         self.zoomMultipaneWindowsByDefault = zoomMultipaneWindowsByDefault
         self.toolbarKeys = toolbarKeys
-        self.showKeyboardOnTerminalTap = showKeyboardOnTerminalTap
+        self.vibratesForBellsAndAgents = vibratesForBellsAndAgents
+        self.vibratesForKeysAndButtons = vibratesForKeysAndButtons
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -307,8 +182,11 @@ struct TerminalSettings: Equatable, Codable, Sendable {
         case theme
         case allowInsecureRSAHostKeys
         case zoomMultipaneWindowsByDefault
-        case toolbarKeys
-        case showKeyboardOnTerminalTap
+        // A layout saved by an earlier build, under "toolbarKeys", isn't read: the default pages changed during the
+        // beta, so everyone starts again from them once, and a layout set from here on is saved under this name.
+        case toolbarKeys = "toolbarKeyPages"
+        case vibratesForBellsAndAgents
+        case vibratesForKeysAndButtons
     }
 
     // Custom decoding keeps older persisted settings (written before these keys
@@ -327,9 +205,13 @@ struct TerminalSettings: Equatable, Codable, Sendable {
                 TerminalToolbarKeys.self,
                 forKey: .toolbarKeys
             ) ?? .default,
-            showKeyboardOnTerminalTap: try container.decodeIfPresent(
+            vibratesForBellsAndAgents: try container.decodeIfPresent(
                 Bool.self,
-                forKey: .showKeyboardOnTerminalTap
+                forKey: .vibratesForBellsAndAgents
+            ) ?? true,
+            vibratesForKeysAndButtons: try container.decodeIfPresent(
+                Bool.self,
+                forKey: .vibratesForKeysAndButtons
             ) ?? true
         )
     }

@@ -1,4 +1,3 @@
-import AppIntents
 import SafariServices
 import SwiftUI
 import UIKit
@@ -30,9 +29,9 @@ private struct RemuxRootContentView: View {
     @StateObject private var model: RemuxRootModel
     @State private var composer: GhosttyComposerModel
     @State private var shortcutStore: ShortcutStore
-    @State private var tailscaleSSHCheckRequests: [TailscaleSSHCheckRequest]
     @State private var pendingTerminalLink: RemuxTerminalDeepLink?
     @State private var terminalLinkError: String?
+    @State private var tailscaleSSHCheckRequests: [TailscaleSSHCheckRequest]
     private let tailscaleSSHCheckEvents: AsyncStream<TailscaleSSHCheckEvent>
 
     init(dependencies: RemuxAppDependencies) {
@@ -76,16 +75,13 @@ private struct RemuxRootContentView: View {
             }
         }
         .onOpenURL { url in
-            if RemuxVoiceComposerEntry.accepts(url) {
-                RemuxVoiceComposerEntry.shared.request()
-            } else if url.scheme?.lowercased() == "remuxdev", url.host?.lowercased() == "open" {
-                if let link = RemuxTerminalDeepLink(url: url) {
-                    terminalLinkError = nil
-                    pendingTerminalLink = link
-                } else {
-                    pendingTerminalLink = nil
-                    terminalLinkError = "This link needs a saved server and a session:window.pane target."
-                }
+            guard url.scheme?.lowercased() == "remuxdev", url.host?.lowercased() == "open" else { return }
+            if let link = RemuxTerminalDeepLink(url: url) {
+                terminalLinkError = nil
+                pendingTerminalLink = link
+            } else {
+                pendingTerminalLink = nil
+                terminalLinkError = "This link needs a saved server and a session:window.pane target."
             }
         }
         .alert("Couldn’t Open Pane", isPresented: Binding(
@@ -96,22 +92,6 @@ private struct RemuxRootContentView: View {
         } message: {
             Text(terminalLinkError ?? "")
         }
-#if DEBUG
-        .overlay(alignment: .topTrailing) {
-            if ProcessInfo.processInfo.environment["REMUX_UI_TEST_VOICE_SHORTCUT"] == "1" {
-                // XCTest cannot press the hardware Action Button. Invoke its
-                // actual intent without routing through another application.
-                Button {
-                    Task { _ = try? await RecordInRemuxComposerIntent().perform() }
-                } label: {
-                    Image(systemName: "mic")
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("Invoke recording shortcut")
-                .accessibilityIdentifier("uitest.voice-shortcut")
-            }
-        }
-#endif
     }
 
     private var currentTailscaleSSHCheckRequest: Binding<TailscaleSSHCheckRequest?> {
@@ -142,42 +122,54 @@ private final class LastConnectionSetup {
     var setup: RemuxRootModel.ConnectionSetupState?
 }
 
+/// The setup sheet's discard question as SwiftUI last reported it, and whether an X waits for it to close. A
+/// reference, so keeping it current doesn't redraw the shell.
+private final class SetupDiscardQuestion {
+    var wasShowing = false
+    var asksAgainOnceClosed = false
+}
+
 private struct RemuxWorkspaceShell: View {
     @Environment(\.scenePhase) private var scenePhase
-    @ObservedObject private var voiceEntry = RemuxVoiceComposerEntry.shared
     @ObservedObject var model: RemuxRootModel
     let composer: GhosttyComposerModel
     let shortcutStore: ShortcutStore
     @Binding var pendingTerminalLink: RemuxTerminalDeepLink?
     @Binding var terminalLinkError: String?
+    @State private var terminalLinkTask: Task<Void, Never>?
     @Binding var tailscaleSSHCheckRequest: TailscaleSSHCheckRequest?
     @State private var retainedTerminalID: SavedWorkspace.ID?
     @State private var isSessionSwitcherPresented = false
     @State private var presentedServerID: SavedServer.ID?
     @State private var connectionSetupSheetShowsServerSummary = true
     @State private var isConnectionSetupSheetPresented = false
+    @State private var isConfirmingSetupDiscard = false
+    @State private var setupDiscardQuestion = SetupDiscardQuestion()
     @State private var lastConnectionSetup = LastConnectionSetup()
-    @State private var voiceEntryTask: Task<Void, Never>?
-    @State private var voiceEntryRequestID: UUID?
-    @State private var voiceEntryNeedsSession = false
-    @State private var terminalLinkTask: Task<Void, Never>?
 
     var body: some View {
         ZStack {
             activeTerminalLayer
             routeLayer
         }
+        .background {
+            HerdrNotificationBannerWindow(
+                center: model.herdrNotifications,
+                shownWorkspaceID: selectedTerminalID,
+                holdsUnsavedInput: model.connectionSetup != nil,
+                onOpen: openHerdrNotification
+            )
+        }
+        .preferredColorScheme(shownTerminalColorScheme)
         .onAppear {
             model.handleAppLifecyclePhase(
                 RemuxAppLifecycleProjection(scenePhase: scenePhase).appLifecyclePhase
             )
             if scenePhase == .background {
                 cancelPendingTerminalLink()
-                cancelPendingVoiceEntry()
                 composer.stopDictationImmediately()
             } else if scenePhase == .active {
                 handlePendingTerminalLink()
-                handlePendingVoiceEntry()
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -186,26 +178,13 @@ private struct RemuxWorkspaceShell: View {
             )
             if newPhase == .background {
                 cancelPendingTerminalLink()
-                cancelPendingVoiceEntry()
                 composer.stopDictationImmediately()
-            } else if newPhase == .active {
+            } else if scenePhase == .active {
                 handlePendingTerminalLink()
-                handlePendingVoiceEntry()
             }
         }
-        .onChange(of: voiceEntry.pendingRequestID, initial: true) { _, _ in
-            handlePendingVoiceEntry()
-        }
-        .onChange(of: pendingTerminalLink, initial: true) { _, link in
-            handlePendingTerminalLink()
-            if link == nil { handlePendingVoiceEntry() }
-        }
+        .onChange(of: pendingTerminalLink, initial: true) { _, _ in handlePendingTerminalLink() }
         .onDisappear { cancelPendingTerminalLink() }
-        .alert("Open a Session First", isPresented: $voiceEntryNeedsSession) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Open a session in Remux Dev, then press the Action Button to record in its composer.")
-        }
         .onChange(of: selectedTerminalID) { _, newValue in
             guard let newValue else { return }
             retainedTerminalID = newValue
@@ -245,7 +224,7 @@ private struct RemuxWorkspaceShell: View {
                 projection: SessionSwitcherProjection(
                     snapshot: model.library,
                     activeSessions: model.activeSessions,
-                    discoveryStates: model.tmuxSessionDiscoveryStates,
+                    discoveries: model.sessionDiscoveries,
                     selectedSessionID: selectedTerminalID
                 ),
                 servers: model.library.servers,
@@ -255,16 +234,13 @@ private struct RemuxWorkspaceShell: View {
                     traceSessionOpenTap(workspaceID)
                     Task { await model.connect(to: workspaceID) }
                 },
-                onResumeAvailableSession: { serverID, sessionName in
+                onResumeAvailableSession: { serverID, locator in
                     Task {
-                        await model.connectToDiscoveredSession(
-                            named: sessionName,
-                            on: serverID
-                        )
+                        await model.connectToDiscoveredSession(locator, on: serverID)
                     }
                 },
                 onDisconnectSession: model.disconnectActiveSession,
-                isCreatingSession: terminalNewSessionSetup != nil,
+                isCreatingSession: terminalNewSessionSetup != nil && model.isSetupActionInProgress,
                 onCreateSession: model.beginNewWorkspace,
                 onCancelCreateSession: model.cancelSetup,
                 newSessionContent: {
@@ -279,14 +255,20 @@ private struct RemuxWorkspaceShell: View {
                         }
                     }
                 },
-                onRefresh: model.refreshTmuxSessions,
-                discoveryStates: model.tmuxSessionDiscoveryStates
+                onRefresh: model.refreshSessions,
+                discoveries: model.sessionDiscoveries,
+                herdrPlaces: model.herdrPlaces(of:),
+                onSelectHerdrWorkspace: model.openHerdrWorkspace(_:bootID:in:),
+                onCreateHerdrWorkspace: model.createHerdrWorkspace(in:),
+                herdrWorkspaceRenameField: model.herdrWorkspaceRenameField(_:in:),
+                onRenameHerdrWorkspace: model.renameHerdrWorkspace(_:to:bootID:in:),
+                herdrWorkspaceCloseConfirmation: model.herdrWorkspaceCloseConfirmation(_:in:),
+                onCloseHerdrWorkspace: model.closeHerdrWorkspace(confirmed:in:),
+                herdrScreen: model.herdrScreen(of:),
+                herdrAgents: model.herdrAgents(of:)
             )
             .remuxSheetPresentationBackground()
-            .ghosttyTerminalChromePresentation(
-                model.terminalSettings.theme.terminalChromeColorScheme,
-                chromeStyle: model.terminalSettings.theme.terminalChromeStyle
-            )
+            .ghosttyTerminalChromePresentation(model.terminalSettings.theme.terminalChromeColorScheme)
             .tailscaleSSHCheckAlert(
                 request: $tailscaleSSHCheckRequest,
                 isActive: true
@@ -295,13 +277,19 @@ private struct RemuxWorkspaceShell: View {
         .sheet(
             isPresented: $isConnectionSetupSheetPresented,
             onDismiss: {
+                // Pulled down while the app still means to show it: cancel the setup, as the X does. When the session
+                // switcher takes the setup over, the sheet isn't meant to show and the setup carries on there.
+                if model.connectionSetup != nil, showsConnectionSetupSheet {
+                    model.cancelSetup()
+                }
                 if model.connectionSetup == nil {
                     lastConnectionSetup.setup = nil
                 }
+                // A question belongs to the sheet it was asked in.
+                setupDiscardQuestion = SetupDiscardQuestion()
             }
         ) {
             connectionSetupSheet
-                .interactiveDismissDisabled()
                 .tailscaleSSHCheckAlert(
                     request: $tailscaleSSHCheckRequest,
                     isActive: true
@@ -317,9 +305,14 @@ private struct RemuxWorkspaceShell: View {
                 isConnectionSetupSheetPresented = true
                 return
             }
-            // The closing sheet first redraws its secure fields empty. SwiftUI
-            // drops content changes made in the update that dismisses a
-            // sheet, so dismiss it on the next turn.
+            // A closing sheet holding a password first redraws its secure fields
+            // empty. SwiftUI drops content changes made in the update that
+            // dismisses a sheet, so that one is dismissed on the next turn; a
+            // sheet without one has nothing to redraw and goes at once.
+            guard lastConnectionSetup.setup.map({ holdsSecretText($0.draft) }) ?? false else {
+                isConnectionSetupSheetPresented = false
+                return
+            }
             DispatchQueue.main.async {
                 isConnectionSetupSheetPresented = showsConnectionSetupSheet
             }
@@ -363,24 +356,59 @@ private struct RemuxWorkspaceShell: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button {
-                            dismissKeyboard()
-                            model.cancelSetup()
+                            closeConnectionSetup(setup)
                         } label: {
                             Image(systemName: "xmark")
                         }
                         .accessibilityLabel("Cancel")
                         .accessibilityIdentifier("connection.cancel")
                         .disabled(model.isSetupActionInProgress)
+                        // On the X, so iOS presents the question from the button that closes the sheet, for a
+                        // refused pull too.
+                        .confirmationDialog(
+                            "Discard Changes?",
+                            isPresented: $isConfirmingSetupDiscard,
+                            titleVisibility: .visible,
+                            presenting: discardMessage(for: setup.mode)
+                        ) { _ in
+                            Button("Discard", role: .destructive) {
+                                model.cancelSetup()
+                            }
+                            .accessibilityIdentifier("connection.discard")
+                            Button("Keep Editing", role: .cancel) {}
+                                .accessibilityIdentifier("connection.keep-editing")
+                        } message: { message in
+                            Text(message)
+                        }
                     }
                 }
             }
             .presentationDetents(presentationDetents(for: setup.mode))
             .presentationDragIndicator(.visible)
-            .remuxSheetPresentationBackground()
-            .ghosttyTerminalChromePresentation(
-                model.terminalSettings.theme.terminalChromeColorScheme,
-                chromeStyle: model.terminalSettings.theme.terminalChromeStyle
+            // A pull closes the sheet as the X does, except while it's connecting, and asks first when something
+            // has been entered in a server form. A sheet holding a password closes through the X's path even
+            // untouched: that empties the password fields before the sheet goes, and closing with them filled makes
+            // iOS offer to save them.
+            .interactiveDismissDisabled(
+                model.isSetupActionInProgress || asksBeforeDiscarding(setup) || holdsSecretText(setup.draft)
             )
+            .onSheetDismissAttempt {
+                guard !model.isSetupActionInProgress else { return }
+                closeConnectionSetup(setup)
+            }
+            .onChange(of: isConfirmingSetupDiscard) { _, isAsking in
+                setupDiscardQuestion.wasShowing = isAsking
+                guard !isAsking, setupDiscardQuestion.asksAgainOnceClosed else { return }
+                setupDiscardQuestion.asksAgainOnceClosed = false
+                // SwiftUI finishes closing the last question later in this same update, and drops one asked before
+                // then.
+                DispatchQueue.main.async {
+                    if let setup = model.connectionSetup, asksBeforeDiscarding(setup) {
+                        isConfirmingSetupDiscard = true
+                    }
+                }
+            }
+            .remuxSheetPresentationBackground()
             .alert(
                 setupSubmissionIssueTitle(setup.submissionIssue),
                 isPresented: setupSubmissionIssueIsPresented(setup.submissionIssue),
@@ -393,6 +421,49 @@ private struct RemuxWorkspaceShell: View {
             } message: { issue in
                 Text(setupSubmissionIssueMessage(issue))
             }
+        }
+    }
+
+    /// What discarding loses, under the question's title, for the forms that ask first. A server form holds a host,
+    /// a user and a key or password; a session form holds only a name, so it closes without asking.
+    private func discardMessage(for mode: RemuxRootModel.SetupMode) -> String? {
+        switch mode {
+        case .newServer:
+            "The new server won't be saved."
+        case .editServer:
+            "Your changes to this server won't be saved."
+        case .newWorkspace, .editWorkspace:
+            nil
+        }
+    }
+
+    /// Whether closing the setup asks first: something has been entered in a form that asks.
+    private func asksBeforeDiscarding(_ setup: RemuxRootModel.ConnectionSetupState) -> Bool {
+        setup.hasChanges && discardMessage(for: setup.mode) != nil
+    }
+
+    private func holdsSecretText(_ draft: TmuxConnectionDraft) -> Bool {
+        !draft.password.isEmpty || !draft.privateKeyPassphrase.isEmpty
+    }
+
+    /// The X, and a pull the sheet held: closes the setup, asking first when something has been entered in a server
+    /// form. The keyboard goes with the sheet.
+    private func closeConnectionSetup(_ setup: RemuxRootModel.ConnectionSetupState) {
+        guard !asksBeforeDiscarding(setup) else {
+            askToDiscard()
+            return
+        }
+        model.cancelSetup()
+    }
+
+    /// Shows the discard question at once, as iOS's own apps do. iOS reports a question closed only once its close
+    /// animation has ended, and SwiftUI finishes closing it in the update after that; one asked before then is shown
+    /// once it has.
+    private func askToDiscard() {
+        if isConfirmingSetupDiscard || setupDiscardQuestion.wasShowing {
+            setupDiscardQuestion.asksAgainOnceClosed = true
+        } else {
+            isConfirmingSetupDiscard = true
         }
     }
 
@@ -491,14 +562,30 @@ private struct RemuxWorkspaceShell: View {
         onSave: @escaping @MainActor () -> Void
     ) -> some View {
         let setupSessionID = model.setupSessionID
+        let serverID = setup.mode.existingServerID
+        // An edited path, address or account wasn't checked, so the server's last check doesn't describe it.
+        let checkedBackends = serverID.flatMap { model.library.server(id: $0) }.map { server in
+            Set([SessionBackend.tmux, .herdr].filter { setup.draft.checksSameExecutable(as: server, for: $0) })
+        } ?? []
+        let discovery = model.sessionDiscovery(for: serverID)
         return ConnectionSetupView(
             draft: setup.draft,
             validation: setup.validation,
             mode: setup.mode,
             setupSessionID: setupSessionID,
-            terminalTheme: model.terminalSettings.theme,
             isActionInProgress: model.isSetupActionInProgress,
             showsServerSummaryForNewSession: showsServerSummaryForNewSession,
+            backendProblems: serverID.map { serverID in
+                model.discoveryNotices(for: serverID).backendProblems.filter { checkedBackends.contains($0.key) }
+            } ?? [:],
+            foundExecutables: Dictionary(uniqueKeysWithValues: checkedBackends.compactMap { backend in
+                discovery[backend].executablePath.map { (backend, $0) }
+            }),
+            opensAdvanced: setup.mode.existingServerID.map { serverID in
+                model.discoveryNotices(for: serverID).showsBackendProblem(
+                    savedBackends: Set(model.library.workspaces(for: serverID).map(\.backend))
+                )
+            } ?? false,
             isClosing: isClosing,
             onChange: model.updateDraft,
             onConnect: onSave,
@@ -550,46 +637,11 @@ private struct RemuxWorkspaceShell: View {
         }
     }
 
-    private func handlePendingVoiceEntry() {
-        guard scenePhase == .active,
-              pendingTerminalLink == nil,
-              let requestID = voiceEntry.pendingRequestID,
-              voiceEntryRequestID != requestID else { return }
-        voiceEntryTask?.cancel()
-        voiceEntryRequestID = requestID
-        voiceEntryTask = Task { @MainActor in
-            let resumed = await model.resumeWorkspaceForVoiceEntry(
-                preferredWorkspaceID: visibleTerminalID
-            )
-            guard !Task.isCancelled, pendingTerminalLink == nil,
-                  voiceEntry.pendingRequestID == requestID else { return }
-            voiceEntry.consume(requestID)
-            guard resumed else {
-                voiceEntryNeedsSession = model.state == .library
-                return
-            }
-            isSessionSwitcherPresented = false
-            guard !composer.isSubmitting else { return }
-            switch composer.dictationController.phase {
-            case .recording:
-                composer.isPresented = true
-                composer.finishDictation()
-            case .starting, .preparing:
-                composer.isPresented = true
-                composer.stopDictationImmediately()
-            case .transcribing:
-                composer.isPresented = true
-            case .idle:
-                composer.open()
-                composer.startDictation()
-            }
-        }
-    }
-
-    private func cancelPendingVoiceEntry() {
-        voiceEntry.cancel()
-        voiceEntryTask?.cancel()
-        voiceEntryRequestID = nil
+    /// The banner's window has closed whatever was presented; the sheet this shell keeps state for
+    /// follows. A server or session form being filled in never gets here: its typing is kept.
+    private func openHerdrNotification(_ banner: HerdrNotificationPolicy.Banner) {
+        isSessionSwitcherPresented = false
+        model.openHerdrNotification(banner)
     }
 
     private func handlePendingTerminalLink() {
@@ -599,8 +651,6 @@ private struct RemuxWorkspaceShell: View {
             terminalLinkTask = nil
             return
         }
-        voiceEntryTask?.cancel()
-        voiceEntryRequestID = nil
         isSessionSwitcherPresented = false
         terminalLinkTask = Task { @MainActor in
             do {
@@ -608,10 +658,8 @@ private struct RemuxWorkspaceShell: View {
                 try await model.openTerminalLink(link)
             } catch is CancellationError {
                 guard !Task.isCancelled, pendingTerminalLink == link else { return }
-                cancelPendingVoiceEntry()
             } catch {
                 guard !Task.isCancelled, pendingTerminalLink == link else { return }
-                cancelPendingVoiceEntry()
                 terminalLinkError = error.localizedDescription
             }
             guard !Task.isCancelled, pendingTerminalLink == link else { return }
@@ -640,6 +688,15 @@ private struct RemuxWorkspaceShell: View {
         return id
     }
 
+    /// Only the terminal on screen sets the window's appearance. Terminals stay
+    /// alive behind Home, which follows the system appearance.
+    private var shownTerminalColorScheme: ColorScheme? {
+        guard let selectedTerminalID else { return nil }
+        return model.activeTerminalScreenEntries
+            .first { $0.id == selectedTerminalID }?
+            .presentation.terminalTheme.terminalChromeColorScheme
+    }
+
     private var visibleTerminalID: SavedWorkspace.ID? {
         selectedTerminalID ?? retainedTerminalID ?? model.activeTerminalScreenEntries.first?.id
     }
@@ -664,6 +721,12 @@ private struct RemuxWorkspaceShell: View {
                     onReconnect: {
                         model.reconnectActiveSession(entry.id, source: .manualButton)
                     },
+                    onCloseSession: {
+                        model.disconnectActiveSession(entry.id)
+                    },
+                    onRestartSession: {
+                        model.reconnectActiveSession(entry.id, source: .restart)
+                    },
                     onUpdateCredentials: {
                         Task {
                             await model.beginCredentialRepair(for: entry.id)
@@ -681,9 +744,11 @@ private struct RemuxWorkspaceShell: View {
                         isSessionSwitcherPresented = true
                     },
                     onShowLibrary: {
-                        dismissKeyboard()
+                        // The terminal gives up the keyboard once Home replaces it, as the screen decides;
+                        // a resign here as well would be taken back while the terminal is still on screen.
                         Task { await model.showLibrary() }
-                    }
+                    },
+                    waitingAgentStatus: { model.waitingAgentStatus }
                 )
                 .id(entry.instanceID)
                 .opacity(isVisible ? 1 : 0)
@@ -716,7 +781,7 @@ private struct RemuxWorkspaceShell: View {
             ConnectionLibraryView(
                 snapshot: model.library,
                 activeSessions: model.activeSessions,
-                discoveryStates: model.tmuxSessionDiscoveryStates,
+                discoveries: model.sessionDiscoveries,
                 terminalSettings: terminalSettingsBinding,
                 shortcutStore: shortcutStore,
                 presentedServerID: $presentedServerID,
@@ -735,18 +800,15 @@ private struct RemuxWorkspaceShell: View {
                     traceSessionOpenTap(workspaceID)
                     Task { await model.connect(to: workspaceID) }
                 },
-                onConnectAvailableSession: { serverID, sessionName in
+                onConnectAvailableSession: { serverID, locator in
                     Task {
-                        await model.connectToDiscoveredSession(
-                            named: sessionName,
-                            on: serverID
-                        )
+                        await model.connectToDiscoveredSession(locator, on: serverID)
                     }
                 },
                 onRefreshServerSessions: { serverID in
-                    await model.refreshTmuxSessionsAndWait(for: serverID)
+                    await model.refreshSessionsAndWait(for: serverID)
                 },
-                onTrustDiscoveryHostKey: model.trustTmuxSessionDiscoveryHostKey,
+                onTrustDiscoveryHostKey: model.trustSessionDiscoveryHostKey,
                 onShowActiveSession: { workspaceID in
                     GhosttyRuntimeTrace.flowBegin(
                         sessionShowFlowID(workspaceID),
@@ -756,6 +818,10 @@ private struct RemuxWorkspaceShell: View {
                     model.showActiveSession(workspaceID)
                 },
                 onDisconnectActiveSession: model.disconnectActiveSession,
+                herdrAgents: model.herdrAgents(of:),
+                onOpenHerdrAgent: { workspaceID, paneID, bootID in
+                    model.openHerdrSession(workspaceID, atPane: paneID, bootID: bootID)
+                },
                 onMoveServers: model.moveServers,
                 onDeleteServer: { serverID in
                     Task { await model.deleteServer(serverID) }
@@ -917,11 +983,14 @@ private struct ActiveTerminalSessionView: View {
     let composer: GhosttyComposerModel
     let shortcutStore: ShortcutStore
     let onReconnect: () -> Void
+    let onCloseSession: () -> Void
+    let onRestartSession: () -> Void
     let onUpdateCredentials: () -> Void
     let onEditServer: () -> Void
     let onTrustHostKey: () -> Void
     let onShowSessions: () -> Void
     let onShowLibrary: () -> Void
+    let waitingAgentStatus: () -> TerminalAgentStatus?
 
     @StateObject private var previewSession: TerminalPreviewSession
 
@@ -932,11 +1001,14 @@ private struct ActiveTerminalSessionView: View {
         composer: GhosttyComposerModel,
         shortcutStore: ShortcutStore,
         onReconnect: @escaping () -> Void,
+        onCloseSession: @escaping () -> Void,
+        onRestartSession: @escaping () -> Void,
         onUpdateCredentials: @escaping () -> Void,
         onEditServer: @escaping () -> Void,
         onTrustHostKey: @escaping () -> Void,
         onShowSessions: @escaping () -> Void,
-        onShowLibrary: @escaping () -> Void
+        onShowLibrary: @escaping () -> Void,
+        waitingAgentStatus: @escaping () -> TerminalAgentStatus?
     ) {
         self.entry = entry
         self.isSelected = isSelected
@@ -944,37 +1016,30 @@ private struct ActiveTerminalSessionView: View {
         self.composer = composer
         self.shortcutStore = shortcutStore
         self.onReconnect = onReconnect
+        self.onCloseSession = onCloseSession
+        self.onRestartSession = onRestartSession
         self.onUpdateCredentials = onUpdateCredentials
         self.onEditServer = onEditServer
         self.onTrustHostKey = onTrustHostKey
         self.onShowSessions = onShowSessions
         self.onShowLibrary = onShowLibrary
+        self.waitingAgentStatus = waitingAgentStatus
         _previewSession = StateObject(
             wrappedValue: TerminalPreviewSession(
-                client: entry.model.terminalPreviewClient,
-                serverDisplayName: entry.model.target.server.displayName
+                client: entry.terminalPreviewClientFactory(),
+                serverDisplayName: entry.runtime.target.server.displayName
             )
         )
     }
 
     var body: some View {
         ZStack {
-            GhosttySurfaceScreen(
-                model: entry.model.terminalScreenAdapter,
-                presentation: entry.presentation,
-                isSelected: isSelected,
-                composer: composer,
-                isTerminalCovered: isAppSheetPresented || previewSession.isPresented,
-                shortcutStore: shortcutStore,
-                attachmentTransferServiceFactory: entry.attachmentTransferServiceFactory,
-                onPreviewSelection: previewSelectionHandler,
-                onReconnect: onReconnect,
-                onShowSessions: onShowSessions,
-                onShowLibrary: onShowLibrary,
-                onUpdateCredentials: onUpdateCredentials,
-                onEditServer: onEditServer,
-                onTrustHostKey: onTrustHostKey
-            )
+            switch entry.runtime {
+            case .tmux(let model):
+                screen(model.terminalScreenAdapter)
+            case .herdr(let model):
+                screen(model.terminalScreenAdapter)
+            }
 
             if previewSession.isPresented {
                 TerminalPreviewView(
@@ -986,24 +1051,83 @@ private struct ActiveTerminalSessionView: View {
         }
     }
 
-    private func openPreview(
-        _ candidate: TerminalPreviewCandidate,
-        from surfaceID: UUID
-    ) {
-        previewSession.open(
-            candidate,
-            resolvingPathWith: entry.model.terminalPreviewPathResolver(
-                for: candidate,
-                from: surfaceID
-            )
+    private func screen<Model: GhosttyTerminalScreenModeling>(_ model: Model) -> some View {
+        GhosttySurfaceScreen(
+            model: model,
+            presentation: entry.presentation,
+            isSelected: isSelected,
+            composer: composer,
+            isTerminalCovered: isAppSheetPresented || previewSession.isPresented,
+            shortcutStore: shortcutStore,
+            attachmentTransferServiceFactory: entry.attachmentTransferServiceFactory,
+            onPreviewSelection: previewSelectionHandler,
+            onReconnect: onReconnect,
+            onCloseSession: onCloseSession,
+            onRestartSession: onRestartSession,
+            onShowSessions: onShowSessions,
+            onShowLibrary: onShowLibrary,
+            waitingAgentStatus: waitingAgentStatus,
+            onUpdateCredentials: onUpdateCredentials,
+            onEditServer: onEditServer,
+            onTrustHostKey: onTrustHostKey
         )
     }
 
+    /// A preview resolves a relative path in the directory of the pane it was printed in.
     private var previewSelectionHandler: ((UUID, TerminalPreviewCandidate) -> Void)? {
         guard previewSession.canOpenPreview else { return nil }
-        return { surfaceID, candidate in
-            openPreview(candidate, from: surfaceID)
+        let runtime = entry.runtime
+        return { [previewSession] surfaceID, candidate in
+            previewSession.open(
+                candidate,
+                resolvingPathWith: runtime.terminalPreviewPathResolver(
+                    for: candidate,
+                    from: surfaceID
+                )
+            )
         }
+    }
+}
+
+/// What deleting a server removes, worded for the confirmation that comes before it. Mirrors
+/// `RemuxRootModel.deleteServer`: the server's saved sessions always go; its sign-in goes only when no
+/// other server shares it. Remux only ever detaches from sessions, so they keep running on the server.
+struct ServerDeletionConfirmation: Equatable {
+    let title: String
+    let message: String
+
+    init(server: SavedServer, snapshot: ConnectionLibrarySnapshot) {
+        title = "Delete \u{201C}\(server.displayName)\u{201D}?"
+
+        var sentences: [String] = []
+        let sessionCount = snapshot.workspaces.filter { $0.serverID == server.id }.count
+        switch sessionCount {
+        case 0:
+            break
+        case 1:
+            sentences.append("Its saved session is removed from Remux.")
+        default:
+            sentences.append("Its \(sessionCount) saved sessions are removed from Remux.")
+        }
+
+        let sharesSignIn = snapshot.servers.contains {
+            $0.id != server.id && $0.identityID == server.identityID
+        }
+        if !sharesSignIn {
+            switch snapshot.identity(id: server.identityID)?.authenticationKind {
+            case .privateKey:
+                sentences.append(
+                    "Its private key is deleted from this device. If Remux generated it, there is no other copy."
+                )
+            case .password:
+                sentences.append("Its saved password is deleted.")
+            case .some(.none), nil:
+                break
+            }
+        }
+
+        sentences.append("Sessions on the server keep running.")
+        message = sentences.joined(separator: " ")
     }
 }
 
@@ -1013,7 +1137,7 @@ private struct ConnectionLibraryView: View {
 
     let snapshot: ConnectionLibrarySnapshot
     let activeSessions: [ActiveTerminalSession]
-    let discoveryStates: [SavedServer.ID: TmuxSessionDiscoveryState]
+    let discoveries: [SavedServer.ID: ServerSessionDiscovery]
     @Binding var terminalSettings: TerminalSettings
     let shortcutStore: ShortcutStore
     @Binding var presentedServerID: SavedServer.ID?
@@ -1022,49 +1146,73 @@ private struct ConnectionLibraryView: View {
     let onEditServer: (SavedServer.ID) -> Void
     let onEditWorkspace: (SavedServer.ID, SavedWorkspace.ID) -> Void
     let onConnect: (SavedWorkspace.ID) -> Void
-    let onConnectAvailableSession: (SavedServer.ID, String) -> Void
+    let onConnectAvailableSession: (SavedServer.ID, SessionLocator) -> Void
     let onRefreshServerSessions: (SavedServer.ID) async -> Void
     let onTrustDiscoveryHostKey: (SSHHostKeyTrustChallenge) -> Void
     let onShowActiveSession: (SavedWorkspace.ID) -> Void
     let onDisconnectActiveSession: (SavedWorkspace.ID) -> Void
+    /// An open Herdr session's agents, which Home follows as they change.
+    let herdrAgents: (SavedWorkspace.ID) -> HerdrAgentPresentation?
+    /// Opens a Herdr session at an agent's pane: the session, the pane and the server boot its id is from.
+    let onOpenHerdrAgent: (SavedWorkspace.ID, String, String?) -> Void
     let onMoveServers: (IndexSet, Int) -> Void
     let onDeleteServer: (SavedServer.ID) -> Void
     let onDeleteWorkspace: (SavedWorkspace.ID) -> Void
 
+    @State private var showsAgents = false
     @State private var showsAllConnectedSessions = false
     @State private var showsAllRecentSessions = false
     @State private var serverEditMode: EditMode = .inactive
+    @State private var serverPendingDeletion: SavedServer?
 
     var body: some View {
         let sessionProjection = SessionSwitcherProjection(
             snapshot: snapshot,
             activeSessions: activeSessions,
-            discoveryStates: discoveryStates,
+            discoveries: discoveries,
             selectedSessionID: nil
         )
+
+        let agents = SessionAgentsProjection(activeSessions: sessionProjection.activeSessions, agents: herdrAgents)
 
         Group {
             if snapshot.servers.isEmpty {
                 LibraryEmptyState(onAddServer: onAddServer)
             } else {
                 List {
+                    agentsSection(agents)
                     activeSessionsSection
-                    serversSection(sessionProjection: sessionProjection)
                     recentSessionsSection
+                    serversSection(sessionProjection: sessionProjection)
                 }
                 .listStyle(.insetGrouped)
                 .environment(\.editMode, $serverEditMode)
+                .animation(.default, value: agents.homeEntries.map(\.id))
                 .accessibilityIdentifier("library.list")
             }
         }
+        .alert(
+            serverPendingDeletion.map { ServerDeletionConfirmation(server: $0, snapshot: snapshot).title } ?? "",
+            isPresented: Binding(
+                get: { serverPendingDeletion != nil },
+                set: { if !$0 { serverPendingDeletion = nil } }
+            ),
+            presenting: serverPendingDeletion
+        ) { server in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) {
+                onDeleteServer(server.id)
+            }
+        } message: { server in
+            Text(ServerDeletionConfirmation(server: server, snapshot: snapshot).message)
+        }
         .libraryHomeGroupedScrollBackground()
-        .libraryHomeChrome(theme: terminalSettings.theme)
         .task(id: terminalRendererWarmupID) {
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
             GhosttyKitRuntime.prewarmTerminalRenderer(terminalSettings: terminalSettings)
         }
-        .navigationTitle("Remux Dev")
+        .navigationTitle("Home")
         .onChange(of: snapshot.servers.count) { _, count in
             if count < 2 { serverEditMode = .inactive }
         }
@@ -1090,12 +1238,15 @@ private struct ConnectionLibraryView: View {
                 .accessibilityIdentifier("library.add-server")
             }
         }
+        .navigationDestination(isPresented: $showsAgents) {
+            SessionAgentsList(projection: agents, onOpen: openAgent)
+        }
         .navigationDestination(isPresented: presentedServerIsActive) {
             if let presentedServerID,
                let server = snapshot.server(id: presentedServerID) {
                 serverDetail(
                     for: server,
-                    availableSessionNames: sessionProjection.availableSessionNames(on: server.id)
+                    availableSessions: sessionProjection.availableSessions(on: server.id)
                 )
             }
         }
@@ -1117,6 +1268,25 @@ private struct ConnectionLibraryView: View {
             terminalSettings.theme.rawValue,
             terminalSettings.fontSize.map(String.init(describing:)) ?? "default",
         ].joined(separator: ":")
+    }
+
+    /// The agents of the open Herdr sessions, above the sessions themselves: an agent that needs the user is
+    /// what they came for. Without agents the section isn't there.
+    @ViewBuilder
+    private func agentsSection(_ agents: SessionAgentsProjection) -> some View {
+        if !agents.entries.isEmpty {
+            Section {
+                SessionAgentsHomeRows(projection: agents, onOpen: openAgent) {
+                    showsAgents = true
+                }
+            } header: {
+                LibraryHomeSectionHeader("Agents")
+            }
+        }
+    }
+
+    private func openAgent(_ session: SessionAgentsProjection.Session, _ agent: HerdrAgentPresentation.Agent) {
+        onOpenHerdrAgent(session.id, agent.paneID, session.bootID)
     }
 
     @ViewBuilder
@@ -1166,6 +1336,7 @@ private struct ConnectionLibraryView: View {
             Section {
                 ForEach(visibleRecentWorkspaces) { workspace in
                     if let server = snapshot.server(id: workspace.serverID) {
+                        let unavailableReason = discoveries[server.id]?.unavailableReason(of: workspace.locator)
                         Button {
                             onConnect(workspace.id)
                         } label: {
@@ -1173,16 +1344,18 @@ private struct ConnectionLibraryView: View {
                                 server: server,
                                 workspace: workspace,
                                 runtimeState: nil,
-                                subtitleMode: .serverAndLastOpened
+                                subtitleMode: .serverAndLastOpened,
+                                unavailableReason: unavailableReason
                             )
                             .accessibilityIdentifier("library.session.resume")
                         }
                         .buttonStyle(.plain)
+                        .disabled(unavailableReason != nil)
                         .swipeActions(edge: .trailing) {
                             Button("Edit") {
                                 onEditWorkspace(server.id, workspace.id)
                             }
-                            .tint(LibraryHomePalette.controlAccent)
+                            .tint(.accentColor)
 
                             Button("Delete", role: .destructive) {
                                 onDeleteWorkspace(workspace.id)
@@ -1220,11 +1393,14 @@ private struct ConnectionLibraryView: View {
             ForEach(snapshot.servers) { server in
                 let workspaces = visibleWorkspaces(for: server.id)
                 let latest = workspaces.first
+                let latestUnavailableReason = latest.flatMap {
+                    discoveries[server.id]?.unavailableReason(of: $0.locator)
+                }
 
                 NavigationLink {
                     serverDetail(
                         for: server,
-                        availableSessionNames: sessionProjection.availableSessionNames(on: server.id)
+                        availableSessions: sessionProjection.availableSessions(on: server.id)
                     )
                 } label: {
                     ServerLibraryRow(
@@ -1243,7 +1419,7 @@ private struct ConnectionLibraryView: View {
                             showsServerSummary: true
                         )
                     } label: {
-                        Label("New Session", systemImage: "plus.square.on.square")
+                        Label("New Session", systemImage: "plus")
                     }
 
                     if let latest {
@@ -1252,6 +1428,7 @@ private struct ConnectionLibraryView: View {
                         } label: {
                             Label("Resume Latest", systemImage: "play.fill")
                         }
+                        .disabled(latestUnavailableReason != nil)
                     }
 
                     Button {
@@ -1261,22 +1438,23 @@ private struct ConnectionLibraryView: View {
                     }
 
                     Button(role: .destructive) {
-                        onDeleteServer(server.id)
+                        serverPendingDeletion = server
                     } label: {
                         Label("Delete Server", systemImage: "trash")
                     }
                 }
-                .swipeActions(edge: .trailing) {
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     Button("Delete", role: .destructive) {
-                        onDeleteServer(server.id)
+                        serverPendingDeletion = server
                     }
                     .tint(.red)
 
-                    if let latest {
+                    // A swipe action can't be disabled, so it isn't offered for a session that can't open.
+                    if let latest, latestUnavailableReason == nil {
                         Button("Resume") {
                             onConnect(latest.id)
                         }
-                        .tint(LibraryHomePalette.controlAccent)
+                        .tint(.accentColor)
                     }
                 }
                 .swipeActions(edge: .leading) {
@@ -1286,7 +1464,7 @@ private struct ConnectionLibraryView: View {
                             showsServerSummary: true
                         )
                     }
-                    .tint(LibraryHomePalette.controlAccent)
+                    .tint(.accentColor)
                 }
                 .libraryHomeListRowSurface()
             }
@@ -1306,7 +1484,6 @@ private struct ConnectionLibraryView: View {
                     }
                     .font(.subheadline)
                     .textCase(nil)
-                    .tint(LibraryHomePalette.controlAccent)
                     .accessibilityLabel(serverEditMode.isEditing ? "Done Reordering Servers" : "Reorder Servers")
                     .accessibilityIdentifier("library.servers.edit")
                 }
@@ -1329,9 +1506,9 @@ private struct ConnectionLibraryView: View {
 
     private var recentWorkspaces: [SavedWorkspace] {
         snapshot.recentWorkspaces(excluding: activeWorkspaceIDs).filter {
-            TmuxSessionReconciliation.includesSavedWorkspace(
+            SessionReconciliation.includesSavedWorkspace(
                 $0,
-                discoveryStates: discoveryStates
+                discoveries: discoveries
             )
         }
     }
@@ -1351,23 +1528,24 @@ private struct ConnectionLibraryView: View {
     private func visibleWorkspaces(for serverID: SavedServer.ID) -> [SavedWorkspace] {
         snapshot.workspaces(for: serverID).filter { workspace in
             activeWorkspaceIDs.contains(workspace.id)
-                || TmuxSessionReconciliation.includesSavedWorkspace(
+                || SessionReconciliation.includesSavedWorkspace(
                     workspace,
-                    discoveryStates: discoveryStates
+                    discoveries: discoveries
                 )
         }
     }
 
     private func serverDetail(
         for server: SavedServer,
-        availableSessionNames: [String]
+        availableSessions: [AvailableSessionSwitcherItem]
     ) -> some View {
         ServerDetailView(
             server: server,
             workspaces: visibleWorkspaces(for: server.id),
             activeSessions: activeSessions.filter { $0.target.server.id == server.id },
-            discoveryState: discoveryStates[server.id] ?? .idle,
-            availableSessionNames: availableSessionNames,
+            discovery: discoveries[server.id] ?? .idle,
+            notices: (discoveries[server.id] ?? .idle).notices,
+            availableSessions: availableSessions,
             onAddWorkspace: { serverID in
                 beginNewWorkspace(
                     for: serverID,
@@ -1380,8 +1558,7 @@ private struct ConnectionLibraryView: View {
             onConnectAvailableSession: onConnectAvailableSession,
             onRefreshSessions: onRefreshServerSessions,
             onTrustHostKey: onTrustDiscoveryHostKey,
-            onDeleteWorkspace: onDeleteWorkspace,
-            terminalTheme: terminalSettings.theme
+            onDeleteWorkspace: onDeleteWorkspace
         )
     }
 
@@ -1414,13 +1591,9 @@ private extension View {
     }
 
     @ViewBuilder
-    func connectionSetupChrome(
-        usesLibraryChrome: Bool,
-        theme: TerminalTheme
-    ) -> some View {
+    func connectionSetupChrome(usesLibraryChrome: Bool) -> some View {
         if usesLibraryChrome {
             remuxAppGroupedScrollBackground()
-                .remuxAppChrome(theme: theme)
         } else {
             scrollContentBackground(.hidden)
         }
@@ -1449,61 +1622,40 @@ private struct ServerDetailView: View {
     let server: SavedServer
     let workspaces: [SavedWorkspace]
     let activeSessions: [ActiveTerminalSession]
-    let discoveryState: TmuxSessionDiscoveryState
-    let availableSessionNames: [String]
+    let discovery: ServerSessionDiscovery
+    let notices: ServerDiscoveryNotices
+    let availableSessions: [AvailableSessionSwitcherItem]
     let onAddWorkspace: (SavedServer.ID) -> Void
     let onEditServer: (SavedServer.ID) -> Void
     let onEditWorkspace: (SavedServer.ID, SavedWorkspace.ID) -> Void
     let onConnect: (SavedWorkspace.ID) -> Void
-    let onConnectAvailableSession: (SavedServer.ID, String) -> Void
+    let onConnectAvailableSession: (SavedServer.ID, SessionLocator) -> Void
     let onRefreshSessions: (SavedServer.ID) async -> Void
     let onTrustHostKey: (SSHHostKeyTrustChallenge) -> Void
     let onDeleteWorkspace: (SavedWorkspace.ID) -> Void
-    let terminalTheme: TerminalTheme
 
     @State private var isReviewingHostKey = false
     @State private var showsAllWorkspaces = false
 
     var body: some View {
         List {
-            Section("Connection") {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Address")
-
-                    Text(server.displayAddress)
-                        .font(.footnote.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
+            if let challenge = notices.hostKey {
+                Section {
+                    hostKeyRow(challenge)
                 }
-                .padding(.vertical, 1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .combine)
-
-                LabeledContent("Sessions") {
-                    Text(
-                        serverSummary(
-                            sessionCount: workspaces.count,
-                            connectedSessionCount: activeSessions.filter {
-                                TerminalRuntimeStateProjection.isRootVisibleConnected($0.runtimeState)
-                            }.count,
-                            latestWorkspace: nil
-                        )
-                    )
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                .libraryHomeListRowSurface()
             }
-            .libraryHomeListRowSurface()
 
             Section("Sessions") {
-                if workspaces.isEmpty {
-                    Text("No Sessions Added to Remux")
+                if notices.isNeitherBackendInstalled {
+                    Text("Remux couldn't find tmux or Herdr on this server.")
                         .foregroundStyle(.secondary)
-                        .padding(.vertical, 2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
+                        .accessibilityIdentifier("library.server.no-backend")
+                    Button("Set Paths") {
+                        onEditServer(server.id)
+                    }
+                    .accessibilityIdentifier("library.server.set-paths")
+                } else if workspaces.isEmpty && availableSessions.isEmpty {
                     Button {
                         onAddWorkspace(server.id)
                     } label: {
@@ -1511,67 +1663,112 @@ private struct ServerDetailView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .accessibilityIdentifier("library.server.new-session.empty")
-                } else {
-                    ForEach(visibleWorkspaces) { workspace in
-                        Button {
+                }
+
+                ForEach(visibleWorkspaces) { workspace in
+                    let problem = notices.backendProblems[workspace.backend]
+                    let unavailableReason = discovery.unavailableReason(of: workspace.locator)
+                    Button {
+                        if problem?.isFixedByPath == true {
+                            onEditServer(server.id)
+                        } else {
                             onConnect(workspace.id)
-                        } label: {
-                            SessionLibraryRow(
-                                server: server,
-                                workspace: workspace,
-                                runtimeState: activeSession(for: workspace.id)?.runtimeState,
-                                subtitleMode: .lastOpenedOnly
-                            )
-                            .accessibilityIdentifier("library.session.resume")
                         }
-                        .buttonStyle(.plain)
-                        .swipeActions(edge: .trailing) {
-                            Button("Edit") {
-                                onEditWorkspace(server.id, workspace.id)
-                            }
-                            .tint(LibraryHomePalette.controlAccent)
-
-                            Button("Delete", role: .destructive) {
-                                onDeleteWorkspace(workspace.id)
-                            }
-                            .tint(.red)
-                        }
+                    } label: {
+                        SessionLibraryRow(
+                            server: server,
+                            workspace: workspace,
+                            runtimeState: activeSession(for: workspace.id)?.runtimeState,
+                            subtitleMode: .lastOpenedOnly,
+                            problem: problem,
+                            unavailableReason: unavailableReason
+                        )
+                        .accessibilityIdentifier("library.session.resume")
                     }
-
-                    if workspaces.count > Self.collapsedWorkspaceCount {
-                        Button {
-                            withAnimation(.snappy) {
-                                showsAllWorkspaces.toggle()
-                            }
-                        } label: {
-                            DisclosureRowLabel(
-                                title: showsAllWorkspaces ? "Show fewer" : "Show more",
-                                systemImage: showsAllWorkspaces ? "chevron.up" : "chevron.down"
-                            )
+                    .buttonStyle(.plain)
+                    .disabled(unavailableReason != nil)
+                    .swipeActions(edge: .trailing) {
+                        Button("Edit") {
+                            onEditWorkspace(server.id, workspace.id)
                         }
-                        .accessibilityIdentifier("library.server.sessions.toggle")
+                        .tint(.accentColor)
+
+                        Button("Delete", role: .destructive) {
+                            onDeleteWorkspace(workspace.id)
+                        }
+                        .tint(.red)
                     }
+                }
+
+                if workspaces.count > Self.collapsedWorkspaceCount {
+                    Button {
+                        withAnimation(.snappy) {
+                            showsAllWorkspaces.toggle()
+                        }
+                    } label: {
+                        DisclosureRowLabel(
+                            title: showsAllWorkspaces ? "Show fewer" : "Show more",
+                            systemImage: showsAllWorkspaces ? "chevron.up" : "chevron.down"
+                        )
+                    }
+                    .accessibilityIdentifier("library.server.sessions.toggle")
+                }
+
+                ForEach(inlineAvailableSessions) { session in
+                    Button {
+                        onConnectAvailableSession(server.id, session.id.locator)
+                    } label: {
+                        AvailableServerSessionRow(session: session)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(session.unavailableReason != nil)
+                    .accessibilityIdentifier("library.server.available.session")
+                }
+
+                if discovery.isLoading || discovery.isIdle {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text("Checking the server…")
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("library.server.available.loading")
+                } else if notices.checkFailed {
+                    Text("Couldn't check \(server.displayName), so its other sessions aren't listed. Pull down to try again.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("library.server.check-failed")
+                }
+
+                if availableSessions.count > Self.maximumInlineAvailableSessionCount {
+                    NavigationLink {
+                        ServerAvailableSessionsView(
+                            sessions: availableSessions,
+                            onSelect: { locator in
+                                onConnectAvailableSession(server.id, locator)
+                            }
+                        )
+                    } label: {
+                        Text("Show All")
+                    }
+                    .accessibilityIdentifier("library.server.available.view-all")
                 }
             }
             .libraryHomeListRowSurface()
-
-            availableSessionsSection
         }
         .listStyle(.insetGrouped)
         .libraryHomeGroupedScrollBackground()
-        .libraryHomeChrome(theme: terminalTheme)
         .refreshable {
             await onRefreshSessions(server.id)
         }
         .task(id: server.id) {
-            guard discoveryState.phase == .idle else { return }
+            guard discovery.hasIdleBackend else { return }
             await onRefreshSessions(server.id)
         }
-        .navigationTitle(server.displayName)
+        .navigationTitle(server.displayName, withSubtitle: server.displayAddress)
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("library.server.detail")
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     onEditServer(server.id)
                 } label: {
@@ -1579,7 +1776,11 @@ private struct ServerDetailView: View {
                 }
                 .accessibilityLabel("Edit Server")
                 .accessibilityIdentifier("library.server.edit")
-
+            }
+            if #available(iOS 26.0, *) {
+                ToolbarSpacer(.fixed, placement: .topBarTrailing)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     onAddWorkspace(server.id)
                 } label: {
@@ -1592,7 +1793,7 @@ private struct ServerDetailView: View {
         .alert(
             "Trust This Server?",
             isPresented: $isReviewingHostKey,
-            presenting: discoveryState.hostKeyChallenge
+            presenting: discovery.hostKeyChallenge
         ) { challenge in
             Button("Cancel", role: .cancel) {}
             if challenge.receivedKeyFingerprint != nil {
@@ -1618,96 +1819,44 @@ private struct ServerDetailView: View {
         return Array(workspaces.prefix(Self.collapsedWorkspaceCount))
     }
 
-    private var inlineAvailableSessionNames: [String] {
-        Array(availableSessionNames.prefix(Self.maximumInlineAvailableSessionCount))
+    private var inlineAvailableSessions: [AvailableSessionSwitcherItem] {
+        Array(availableSessions.prefix(Self.maximumInlineAvailableSessionCount))
     }
 
-    @ViewBuilder
-    private var availableSessionsSection: some View {
-        Section {
-            if discoveryState.isLoading || discoveryState.phase == .idle {
-                HStack(spacing: 12) {
-                    ProgressView()
-                    Text("Checking sessions…")
+    /// At the top: nothing on the server can be checked until the key is reviewed. A key seen for the first
+    /// time is routine; only a changed key, which can mean someone is in the middle, is red.
+    private func hostKeyRow(_ challenge: SSHHostKeyTrustChallenge) -> some View {
+        let isChanged = challenge.kind == .changed
+        return Button {
+            isReviewingHostKey = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: isChanged ? "exclamationmark.triangle.fill" : "checkmark.shield")
+                    .font(.title3)
+                    .foregroundStyle(isChanged ? Color.red : Color.secondary)
+                    .frame(width: 30)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isChanged ? "Host key changed" : "Verify this server")
+                        .font(.headline)
+                        .foregroundStyle(isChanged ? Color.red : Color.accentColor)
+                    Text(isChanged ? "Remux won't connect until you review it." : "First connection. Check its host key.")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
-                .accessibilityIdentifier("library.server.available.loading")
-            }
 
-            if discoveryState.phase == .failed {
-                discoveryFailureRow
-            }
+                Spacer(minLength: 8)
 
-            ForEach(inlineAvailableSessionNames, id: \.self) { sessionName in
-                Button {
-                    onConnectAvailableSession(server.id, sessionName)
-                } label: {
-                    AvailableServerSessionRow(sessionName: sessionName)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("library.server.available.session")
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
-
-            if availableSessionNames.count > Self.maximumInlineAvailableSessionCount {
-                NavigationLink {
-                    ServerAvailableSessionsView(
-                        sessionNames: availableSessionNames,
-                        terminalTheme: terminalTheme,
-                        onSelect: { sessionName in
-                            onConnectAvailableSession(server.id, sessionName)
-                        }
-                    )
-                } label: {
-                    DisclosureRowLabel(
-                        title: "View all \(availableSessionNames.count)",
-                        systemImage: "magnifyingglass"
-                    )
-                }
-                .accessibilityIdentifier("library.server.available.view-all")
-            } else if discoveryState.phase == .loaded,
-                      availableSessionNames.isEmpty {
-                Text("No other sessions found")
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("library.server.available.empty")
-            }
-        } header: {
-            LibraryHomeSectionHeader("Available on Server")
-        } footer: {
-            if !availableSessionNames.isEmpty {
-                Text("Select a session to add it to Remux.")
-            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
         }
-        .libraryHomeListRowSurface()
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("library.server.host-key")
     }
-
-    private var discoveryFailureTitle: String {
-        if discoveryState.hostKeyChallenge != nil {
-            return "Trust the SSH host key to check sessions"
-        }
-        return discoveryState.executableProblem?.message ?? "Couldn’t check sessions"
-    }
-
-    private var discoveryFailureRow: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label(discoveryFailureTitle, systemImage: "exclamationmark.triangle")
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("library.server.available.failure")
-
-            if discoveryState.hostKeyChallenge != nil {
-                Button("Review SSH Host Key") {
-                    isReviewingHostKey = true
-                }
-                .accessibilityIdentifier("library.server.available.review-host-key")
-            } else {
-                Button("Retry") {
-                    Task { await onRefreshSessions(server.id) }
-                }
-                .accessibilityIdentifier("library.server.available.retry")
-            }
-        }
-        .padding(.vertical, 2)
-    }
-
 }
 
 private func sshHostKeyTrustMessage(for challenge: SSHHostKeyTrustChallenge) -> String {
@@ -1721,57 +1870,73 @@ private func sshHostKeyTrustMessage(for challenge: SSHHostKeyTrustChallenge) -> 
 }
 
 private struct AvailableServerSessionRow: View {
-    let sessionName: String
+    let session: AvailableSessionSwitcherItem
+
+    private var sessionName: String {
+        session.id.locator.name
+    }
+
+    /// The logo tells tmux from Herdr; a Herdr session can be listed while stopped, or unavailable with
+    /// Herdr's reason.
+    private var detail: String {
+        if let reason = session.unavailableReason { return "Unavailable: \(reason)" }
+        return session.isRunning ? "On the server" : "Stopped"
+    }
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "terminal")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(LibraryHomePalette.rowIconForeground)
-                .frame(width: 30, height: 30)
-                .background(
-                    LibraryHomePalette.rowIconSurface,
-                    in: RoundedRectangle(cornerRadius: 7)
-                )
+            SessionBackendLogo(backend: session.id.locator.backend)
 
-            Text(sessionName)
-                .font(.headline)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(sessionName)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
 
             Spacer(minLength: 8)
+
+            if session.unavailableReason == nil {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
         }
         .padding(.vertical, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(sessionName)
-        .accessibilityHint("Add this session to Remux")
-        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel("\(sessionName), \(session.id.locator.backend.displayName), \(detail)")
+        .accessibilityHint(session.unavailableReason == nil ? "Add this session to Remux" : "")
+        .accessibilityAddTraits(session.unavailableReason == nil ? .isButton : [])
     }
 }
 
 private struct ServerAvailableSessionsView: View {
-    let sessionNames: [String]
-    let terminalTheme: TerminalTheme
-    let onSelect: (String) -> Void
+    let sessions: [AvailableSessionSwitcherItem]
+    let onSelect: (SessionLocator) -> Void
 
     @State private var query = ""
 
     var body: some View {
         List {
             Section {
-                ForEach(filteredSessionNames, id: \.self) { sessionName in
+                ForEach(filteredSessions) { session in
                     Button {
-                        onSelect(sessionName)
+                        onSelect(session.id.locator)
                     } label: {
-                        AvailableServerSessionRow(sessionName: sessionName)
+                        AvailableServerSessionRow(session: session)
                     }
                     .buttonStyle(.plain)
+                    .disabled(session.unavailableReason != nil)
                     .accessibilityIdentifier("library.server.available.result")
                 }
 
-                if filteredSessionNames.isEmpty {
+                if filteredSessions.isEmpty {
                     ContentUnavailableView.search(text: query)
                         .listRowSeparator(.hidden)
                 }
@@ -1780,16 +1945,15 @@ private struct ServerAvailableSessionsView: View {
         }
         .listStyle(.insetGrouped)
         .libraryHomeGroupedScrollBackground()
-        .libraryHomeChrome(theme: terminalTheme)
         .navigationTitle("Available Sessions")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: "Search sessions")
     }
 
-    private var filteredSessionNames: [String] {
-        guard !query.isEmpty else { return sessionNames }
-        return sessionNames.filter {
-            $0.localizedCaseInsensitiveContains(query)
+    private var filteredSessions: [AvailableSessionSwitcherItem] {
+        guard !query.isEmpty else { return sessions }
+        return sessions.filter {
+            $0.id.locator.name.localizedCaseInsensitiveContains(query)
         }
     }
 }
@@ -1806,6 +1970,35 @@ struct DisclosureRowLabel: View {
     }
 }
 
+/// What a key made on this device means, behind an info button beside it, as iOS puts details beside a
+/// Wi-Fi network: the row itself still makes or shows the key.
+private struct DeviceKeyInfoButton: View {
+    @State private var isPresented = false
+
+    var body: some View {
+        Button {
+            isPresented = true
+        } label: {
+            Image(systemName: "info.circle")
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("About Secure Enclave keys")
+        .accessibilityIdentifier("connection.private-key.device-key-info")
+        .popover(isPresented: $isPresented) {
+            Text("The private key is generated and used inside this \(UIDevice.current.model)’s security hardware, the Secure Enclave. It can’t be exported or transferred to another device.")
+                .font(.footnote)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: 280, alignment: .leading)
+                .padding()
+                .presentationCompactAdaptation(.popover)
+        }
+    }
+}
+
 private struct LibraryEmptyState: View {
     let onAddServer: () -> Void
 
@@ -1817,11 +2010,10 @@ private struct LibraryEmptyState: View {
                 Image(systemName: "server.rack")
             }
         } description: {
-            Text("Add an SSH server to start using tmux sessions from this phone.")
+            Text("Add a server to start a session.")
         } actions: {
             LibraryEmptyAddServerButton(action: onAddServer)
         }
-        .tint(LibraryHomePalette.controlAccent)
         .padding(.horizontal, 40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .offset(y: -48)
@@ -1845,16 +2037,9 @@ private struct LibraryEmptyAddServerButton: View {
 private extension View {
     @ViewBuilder
     func libraryEmptyPrimaryAction() -> some View {
-        if #available(iOS 26.0, *) {
-            self
-                .buttonStyle(.glass)
-                .tint(LibraryHomePalette.controlAccent)
-        } else {
-            self
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .tint(LibraryHomePalette.controlAccent)
-        }
+        self
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
     }
 }
 
@@ -1863,11 +2048,7 @@ private struct ActiveSessionLibraryRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "dot.radiowaves.left.and.right")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(LibraryHomePalette.rowIconForeground)
-                .frame(width: 30, height: 30)
-                .background(LibraryHomePalette.rowIconSurface, in: RoundedRectangle(cornerRadius: 7))
+            SessionBackendLogo(backend: session.target.workspace.backend)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(session.target.workspace.sessionName)
@@ -1904,16 +2085,14 @@ private struct SessionLibraryRow: View {
     let workspace: SavedWorkspace
     let runtimeState: TerminalRuntimeState?
     let subtitleMode: SubtitleMode
-    var iconForeground: Color = LibraryHomePalette.rowIconForeground
-    var iconBackground: Color = LibraryHomePalette.rowIconSurface
+    /// What the server's last check found wrong with this session's backend.
+    var problem: BackendProblem?
+    /// Why the session can't be opened, as the server's newest list says.
+    var unavailableReason: String?
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "terminal")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(iconForeground)
-                .frame(width: 30, height: 30)
-                .background(iconBackground, in: RoundedRectangle(cornerRadius: 7))
+            SessionBackendLogo(backend: workspace.backend)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(workspace.sessionName)
@@ -1929,9 +2108,11 @@ private struct SessionLibraryRow: View {
                 TerminalRuntimeStateIndicator(state: runtimeState)
             }
 
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
+            if unavailableReason == nil {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
         }
         .padding(.vertical, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1941,10 +2122,30 @@ private struct SessionLibraryRow: View {
 
     @ViewBuilder
     private var subtitle: some View {
+        if let unavailableReason {
+            Text("Unavailable: \(unavailableReason)")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        } else if let problem {
+            // Wraps rather than truncates: beside a session's state, "Set path" would be cut off.
+            Text(problem.sessionRowLine(for: workspace.backend))
+                .font(.footnote)
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+        } else {
+            lastOpenedSubtitle
+        }
+    }
+
+    @ViewBuilder
+    private var lastOpenedSubtitle: some View {
         switch subtitleMode {
         case .serverAndLastOpened:
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 Text(server.displayName)
+                Text("·")
+                    .accessibilityHidden(true)
                 SessionLastOpenedText(date: workspace.lastOpenedAt)
             }
             .font(.footnote)
@@ -1979,17 +2180,11 @@ private struct ServerLibraryRow: View {
                     .font(.headline)
                     .lineLimit(1)
 
-                Text(server.displayAddress)
-                    .font(.footnote.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .textSelection(.enabled)
-
                 Text(
-                    serverSummary(
+                    server.displayAddress + " · " + serverSummary(
                         sessionCount: sessionCount,
                         connectedSessionCount: connectedSessionCount,
-                        latestWorkspace: latestWorkspace
+                        latestWorkspace: nil
                     )
                 )
                 .font(.footnote)
@@ -2042,7 +2237,7 @@ private struct TerminalSettingsView: View {
         Form {
             Section("Font") {
                 Toggle("Use default size", isOn: useDefaultFontBinding)
-                    .tint(LibraryHomePalette.controlAccent)
+                    .tint(.accentColor)
                     .accessibilityIdentifier("settings.use-default-font")
 
                 Stepper(
@@ -2081,28 +2276,22 @@ private struct TerminalSettingsView: View {
                     "Zoom multipane windows",
                     isOn: zoomMultipaneWindowsByDefaultBinding
                 )
-                .tint(LibraryHomePalette.controlAccent)
+                .tint(.accentColor)
                 .accessibilityIdentifier("settings.zoom-multipane-windows-by-default")
             } header: {
                 Text("Windows & Panes")
             } footer: {
                 Text(
-                    "You can override this per window from Panes. Remux normally clears zooms "
-                        + "it applied when closing. If one remains on the server, use prefix + z."
+                    "tmux windows and Herdr tabs with more than one pane show one pane at a time. "
+                        + "To see all of a window's or tab's panes, turn Zoom off in Panes. Other devices see "
+                        + "the zoom while you're in a Herdr session, and until you end a tmux session."
                 )
             }
             .libraryHomeListRowSurface()
 
-            Section {
-                Toggle("Show keyboard on terminal tap", isOn: showKeyboardOnTerminalTapBinding)
-                    .tint(LibraryHomePalette.controlAccent)
-                    .accessibilityIdentifier("settings.show-keyboard-on-terminal-tap")
-
+            Section("Keyboard") {
                 NavigationLink {
-                    TerminalToolbarKeysSettingsView(
-                        toolbarKeys: toolbarKeysBinding,
-                        theme: settings.theme
-                    )
+                    TerminalToolbarKeysSettingsView(toolbarKeys: toolbarKeysBinding, shortcutStore: shortcutStore)
                 } label: {
                     Label {
                         LabeledContent("Toolbar Keys") {
@@ -2117,34 +2306,37 @@ private struct TerminalSettingsView: View {
                 .accessibilityValue(settings.toolbarKeys.summary)
 
                 NavigationLink {
-                    ShortcutsSettingsView(
-                        store: shortcutStore,
-                        theme: settings.theme
-                    )
+                    ShortcutsSettingsView(store: shortcutStore)
                 } label: {
                     Label("Shortcuts", systemImage: "keyboard")
                 }
                 .accessibilityIdentifier("settings.shortcuts")
-            } header: {
-                Text("Keyboard")
-            } footer: {
-                Text("Turn off to tap terminal apps without opening the keyboard. Override this for each window in Windows. Use the keyboard button to type.")
             }
             .libraryHomeListRowSurface()
 
-            Section {
-                NavigationLink {
-                    RemuxDictationSettingsView()
-                } label: {
-                    Label("Dictation", systemImage: "mic")
+            // Only a phone vibrates.
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                Section("Haptics") {
+                    Toggle(isOn: vibratesForBellsAndAgentsBinding) {
+                        Text("Bells and agents")
+                        Text("Vibrate when a program rings the bell, or an agent needs you or finishes.")
+                    }
+                    .tint(.accentColor)
+                    .accessibilityIdentifier("settings.haptics.bells-and-agents")
+
+                    Toggle(isOn: vibratesForKeysAndButtonsBinding) {
+                        Text("Keys and buttons")
+                        Text("Vibrate when you press toolbar keys and buttons in Remux.")
+                    }
+                    .tint(.accentColor)
+                    .accessibilityIdentifier("settings.haptics.keys-and-buttons")
                 }
-                .accessibilityIdentifier("settings.dictation")
+                .libraryHomeListRowSurface()
             }
-            .libraryHomeListRowSurface()
 
             Section {
                 Toggle("Allow older RSA host keys", isOn: allowInsecureRSAHostKeysBinding)
-                    .tint(LibraryHomePalette.controlAccent)
+                    .tint(.accentColor)
                     .accessibilityIdentifier("settings.allow-insecure-rsa")
                     .accessibilityHint(
                         "Allows legacy RSA host-key signatures using SHA-1; "
@@ -2161,7 +2353,6 @@ private struct TerminalSettingsView: View {
             .libraryHomeListRowSurface()
         }
         .libraryHomeGroupedScrollBackground()
-        .libraryHomeChrome(theme: settings.theme)
         .navigationTitle("Settings")
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("settings.form")
@@ -2224,97 +2415,32 @@ private struct TerminalSettingsView: View {
         )
     }
 
+    private var vibratesForBellsAndAgentsBinding: Binding<Bool> {
+        Binding(
+            get: { settings.vibratesForBellsAndAgents },
+            set: { value in
+                settings.vibratesForBellsAndAgents = value
+                sourceSettings = settings
+            }
+        )
+    }
+
+    private var vibratesForKeysAndButtonsBinding: Binding<Bool> {
+        Binding(
+            get: { settings.vibratesForKeysAndButtons },
+            set: { value in
+                settings.vibratesForKeysAndButtons = value
+                sourceSettings = settings
+            }
+        )
+    }
+
     private var toolbarKeysBinding: Binding<TerminalToolbarKeys> {
         Binding(
             get: { settings.toolbarKeys },
             set: { value in
                 settings.toolbarKeys = value
                 sourceSettings = settings
-            }
-        )
-    }
-
-    private var showKeyboardOnTerminalTapBinding: Binding<Bool> {
-        Binding(
-            get: { settings.showKeyboardOnTerminalTap },
-            set: { value in
-                settings.showKeyboardOnTerminalTap = value
-                sourceSettings = settings
-            }
-        )
-    }
-}
-
-private struct TerminalToolbarKeysSettingsView: View {
-    @Binding var toolbarKeys: TerminalToolbarKeys
-    let theme: TerminalTheme
-
-    var body: some View {
-        Form {
-            Section {
-                toolbarKeyPicker(
-                    "First Key",
-                    selection: binding(for: \.first),
-                    identifier: "settings.toolbar-keys.slot.0"
-                )
-                toolbarKeyPicker(
-                    "Second Key",
-                    selection: binding(for: \.second),
-                    identifier: "settings.toolbar-keys.slot.1"
-                )
-                toolbarKeyPicker(
-                    "Third Key",
-                    selection: binding(for: \.third),
-                    identifier: "settings.toolbar-keys.slot.2"
-                )
-            } header: {
-                Text("Key Layout")
-            } footer: {
-                Text(
-                    "These keys appear on the left side of the terminal toolbar. "
-                        + "Touch and hold the first key to open Shortcuts."
-                )
-            }
-            .libraryHomeListRowSurface()
-
-            if toolbarKeys != .default {
-                Section {
-                    Button("Reset to Defaults") {
-                        toolbarKeys = .default
-                    }
-                    .accessibilityIdentifier("settings.toolbar-keys.reset")
-                }
-                .libraryHomeListRowSurface()
-            }
-        }
-        .libraryHomeGroupedScrollBackground()
-        .libraryHomeChrome(theme: theme)
-        .navigationTitle("Toolbar Keys")
-        .navigationBarTitleDisplayMode(.inline)
-        .accessibilityIdentifier("settings.toolbar-keys.form")
-    }
-
-    private func toolbarKeyPicker(
-        _ title: String,
-        selection: Binding<TerminalToolbarKey>,
-        identifier: String
-    ) -> some View {
-        Picker(title, selection: selection) {
-            ForEach(TerminalToolbarKey.allCases, id: \.self) { key in
-                Text(key.settingsTitle).tag(key)
-            }
-        }
-        .pickerStyle(.navigationLink)
-        .accessibilityIdentifier(identifier)
-    }
-
-    private func binding(
-        for keyPath: WritableKeyPath<TerminalToolbarKeys, TerminalToolbarKey>
-    ) -> Binding<TerminalToolbarKey> {
-        Binding(
-            get: { toolbarKeys[keyPath: keyPath] },
-            set: { value in
-                toolbarKeys[keyPath: keyPath] = value
             }
         )
     }
@@ -2413,14 +2539,30 @@ private struct SSHPublicKeyInstallRequest: Identifiable {
     let setupSessionID: UUID
 }
 
+/// What a private key action row shows once its action has run.
+private struct PrivateKeyActionOutcome {
+    let message: String
+    let systemImage: String
+    let style: AnyShapeStyle
+    let accessibilityIdentifier: String
+}
+
 struct ConnectionSetupView: View {
     let draft: TmuxConnectionDraft
     let validation: TmuxConnectionDraftValidation
     let mode: RemuxRootModel.SetupMode
     let setupSessionID: UUID?
-    let terminalTheme: TerminalTheme
     let isActionInProgress: Bool
     let showsServerSummaryForNewSession: Bool
+    /// What the server's last check found wrong with each backend whose executable the draft still names as
+    /// checked: each path says it, and New Session says it for the kind chosen.
+    let backendProblems: [SessionBackend: BackendProblem]
+    /// Where the server's last check found each backend's program, for the backends the draft still names as
+    /// checked: a path left on Automatic says it.
+    let foundExecutables: [SessionBackend: String]
+    /// Advanced starts open, on the paths, when the server page shows a backend's problem. A backend missing
+    /// from a server where none of its sessions is saved leaves it closed.
+    let opensAdvanced: Bool
     /// The sheet is closing, so the secure fields show empty. iOS offers to
     /// save the password in a secure field that is still filled when its
     /// sheet closes, and Remux keeps server secrets in its own Keychain only.
@@ -2443,6 +2585,7 @@ struct ConnectionSetupView: View {
         case port
         case username
         case tmuxExecutablePath
+        case herdrExecutablePath
         case password
         case privateKeyPassphrase
         case sessionName
@@ -2452,6 +2595,7 @@ struct ConnectionSetupView: View {
     @State private var publicKeyCopyMessage: String?
     @State private var publicKeyInstallRequest: SSHPublicKeyInstallRequest?
     @State private var publicKeyInstallConfirmation: SSHPublicKeyInstallConfirmation?
+    @State private var isAdvancedExpanded = false
     @FocusState private var focusedField: Field?
 
     var body: some View {
@@ -2475,7 +2619,6 @@ struct ConnectionSetupView: View {
                         keyPath: \.host,
                         field: .host,
                         validationMessage: validation.host,
-                        textStyle: .monospaced,
                         keyboardType: .URL,
                         accessibilityIdentifier: "connection.host"
                     )
@@ -2486,8 +2629,7 @@ struct ConnectionSetupView: View {
                         keyPath: \.port,
                         field: .port,
                         validationMessage: validation.port,
-                        textStyle: .monospaced,
-                        keyboardType: .numberPad,
+                        keyboardType: .numbersAndPunctuation,
                         accessibilityIdentifier: "connection.port"
                     )
 
@@ -2497,7 +2639,7 @@ struct ConnectionSetupView: View {
                         keyPath: \.username,
                         field: .username,
                         validationMessage: validation.username,
-                        textStyle: .monospaced,
+                        submitLabel: nextField(after: .username) == nil ? .go : .next,
                         accessibilityIdentifier: "connection.username"
                     )
 
@@ -2544,13 +2686,27 @@ struct ConnectionSetupView: View {
 
             if showsEditableServerFields {
                 Section {
-                    tmuxExecutableInputRow()
-                } header: {
-                    Text("tmux")
+                    advancedToggleRow
+                    if isAdvancedShown {
+                        tmuxExecutableInputRow()
+                        herdrExecutableInputRow()
+                    }
+                } footer: {
+                    if isAdvancedShown {
+                        Text("Leave a path empty to find it automatically.")
+                    }
                 }
                 .connectionSetupListRowSurface(usesLibraryChrome: showsEditableServerFields)
             } else if showsSessionFields {
                 Section {
+                    if case .newWorkspace = mode {
+                        Picker("Kind", selection: backendBinding) {
+                            Text("tmux").tag(SessionBackend.tmux)
+                            Text("Herdr").tag(SessionBackend.herdr)
+                        }
+                        .pickerStyle(.segmented)
+                        .accessibilityIdentifier("connection.session.kind")
+                    }
                     sessionNameInputRow(title: "Name")
                 } header: {
                     Text("Session")
@@ -2561,11 +2717,13 @@ struct ConnectionSetupView: View {
             }
         })
         .disabled(isActionInProgress)
-        .connectionSetupChrome(
-            usesLibraryChrome: showsEditableServerFields,
-            theme: terminalTheme
-        )
-        .scrollDismissesKeyboard(.interactively)
+        .connectionSetupChrome(usesLibraryChrome: showsEditableServerFields)
+        .onAppear {
+            if opensAdvanced {
+                isAdvancedExpanded = true
+            }
+        }
+        .scrollDismissesKeyboard(.immediately)
         .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -2580,19 +2738,9 @@ struct ConnectionSetupView: View {
                         Text(primaryActionTitle)
                     }
                 }
-                .fontWeight(.semibold)
+                .prominentConfirmationStyle()
                 .disabled(!canSubmit || isActionInProgress)
                 .accessibilityIdentifier("connection.save")
-            }
-
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button {
-                    dismissKeyboard()
-                } label: {
-                    Text("Done")
-                        .fontWeight(.semibold)
-                }
             }
         }
         .fileImporter(
@@ -2655,23 +2803,97 @@ struct ConnectionSetupView: View {
                 switch draft.authenticationKind {
                 case .password:
                     return .password
-                case .privateKey:
+                case .privateKey where shouldShowPrivateKeyPassphrase:
                     return .privateKeyPassphrase
-                case .none:
+                case .privateKey, .none:
                     break
                 }
             }
-            if showsEditableServerFields { return .tmuxExecutablePath }
-            if showsSessionFields { return .sessionName }
-            return nil
+            return fieldAfterAuthentication
         case .password, .privateKeyPassphrase:
-            if showsEditableServerFields { return .tmuxExecutablePath }
-            return showsSessionFields ? .sessionName : nil
+            return fieldAfterAuthentication
         case .tmuxExecutablePath:
+            return .herdrExecutablePath
+        case .herdrExecutablePath:
             return showsSessionFields ? .sessionName : nil
         case .sessionName:
             return nil
         }
+    }
+
+    /// The path field is hidden while Advanced is collapsed, so Next skips it.
+    private var fieldAfterAuthentication: Field? {
+        if showsEditableServerFields && isAdvancedShown { return .tmuxExecutablePath }
+        return showsSessionFields ? .sessionName : nil
+    }
+
+    /// Save stays disabled while a path is invalid, so the paths are checked as
+    /// they are typed and Advanced can't hide a problem.
+    private var tmuxExecutablePathMessage: String? {
+        validation.tmuxExecutablePath
+            ?? TmuxConnectionDraftValidator.executablePathProblem(draft.tmuxExecutablePath)
+    }
+
+    private var herdrExecutablePathMessage: String? {
+        validation.herdrExecutablePath
+            ?? TmuxConnectionDraftValidator.executablePathProblem(draft.herdrExecutablePath)
+    }
+
+    /// Save stays disabled while the name is invalid, so a Herdr name is checked by Herdr's rule as it
+    /// is typed.
+    private var sessionNameMessage: String? {
+        if let message = validation.sessionName { return message }
+        let name = draft.sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard draft.backend == .herdr, !name.isEmpty else { return nil }
+        return TmuxConnectionDraftValidator.herdrSessionNameProblem(name)
+    }
+
+    private var hasExecutablePathProblem: Bool {
+        tmuxExecutablePathMessage != nil || herdrExecutablePathMessage != nil
+    }
+
+    private var isAdvancedShown: Bool {
+        isAdvancedExpanded || hasExecutablePathProblem
+    }
+
+    /// Opens and closes Advanced. Its fields follow as rows of the same section, lined up with the form's other
+    /// fields; a disclosure group would indent them as if they were nested.
+    private var advancedToggleRow: some View {
+        Button {
+            withAnimation {
+                // A collapse is ignored while a path's problem holds Advanced open, so correcting the
+                // path doesn't close it mid-edit.
+                isAdvancedExpanded = !isAdvancedShown || hasExecutablePathProblem
+            }
+        } label: {
+            HStack {
+                Text("Advanced")
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.bold))
+                    .rotationEffect(.degrees(isAdvancedShown ? 90 : 0))
+            }
+            .foregroundStyle(Color.primary)
+            .contentShape(Rectangle())
+        }
+        .accessibilityValue(isAdvancedShown ? "Expanded" : "Collapsed")
+    }
+
+    /// Choosing Herdr fills in Herdr's default name when the field is empty, and choosing tmux takes it
+    /// out again if it is still there.
+    private var backendBinding: Binding<SessionBackend> {
+        Binding(
+            get: { draft.backend },
+            set: { backend in
+                onChange { draft in
+                    let name = draft.sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if name.isEmpty || name == draft.backend.defaultSessionName {
+                        draft.sessionName = backend.defaultSessionName
+                    }
+                    draft.backend = backend
+                }
+            }
+        )
     }
 
     private func submitIfPossible() {
@@ -2806,7 +3028,7 @@ struct ConnectionSetupView: View {
         case .newServer:
             nil
         case .editServer:
-            "Updates the saved endpoint for future connections."
+            "Changes apply the next time you connect."
         case .newWorkspace, .editWorkspace:
             nil
         }
@@ -2815,11 +3037,19 @@ struct ConnectionSetupView: View {
     private var sessionSectionFooter: String {
         switch mode {
         case .newWorkspace:
-            "Names a tmux session on this server. Reuse a name to attach to an existing session."
+            let naming = switch draft.backend {
+            case .tmux:
+                "Names a tmux session on this server. Reuse a name to attach to an existing session."
+            case .herdr:
+                "Letters, numbers, dots, underscores and hyphens, up to 64 characters. Opens the Herdr session with this name, and starts it if it isn't running."
+            }
+            guard let problem = backendProblems[draft.backend] else { return naming }
+            let note = [problem.message(for: draft.backend), problem.detail].compactMap { $0 }
+            return note.joined(separator: "\n") + "\n\n" + naming
         case .editWorkspace:
-            "Renaming applies the next time you connect."
+            return "Renaming applies the next time you connect."
         case .newServer, .editServer:
-            ""
+            return ""
         }
     }
 
@@ -2848,6 +3078,7 @@ struct ConnectionSetupView: View {
         autocorrectionDisabled: Bool = true,
         keyboardType: UIKeyboardType = .default,
         submitLabel: SubmitLabel = .next,
+        note: FieldNote? = nil,
         accessibilityIdentifier: String
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -2855,18 +3086,47 @@ struct ConnectionSetupView: View {
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            TextField(placeholder, text: binding(for: keyPath))
-                .textInputAutocapitalization(textInputAutocapitalization)
-                .autocorrectionDisabled(autocorrectionDisabled)
-                .keyboardType(keyboardType)
-                .font(textStyle.font)
-                .multilineTextAlignment(.leading)
-                .focused($focusedField, equals: field)
-                .submitLabel(submitLabel)
-                .onSubmit { advance(from: field) }
-                .accessibilityIdentifier(accessibilityIdentifier)
+            HStack(spacing: 8) {
+                TextField(placeholder, text: binding(for: keyPath))
+                    .textInputAutocapitalization(textInputAutocapitalization)
+                    .autocorrectionDisabled(autocorrectionDisabled)
+                    .keyboardType(keyboardType)
+                    .font(textStyle.font)
+                    .multilineTextAlignment(.leading)
+                    .focused($focusedField, equals: field)
+                    .submitLabel(submitLabel)
+                    .onSubmit { advance(from: field) }
+                    .accessibilityIdentifier(accessibilityIdentifier)
+
+                // The system text field's clear button, which SwiftUI's TextField doesn't offer.
+                if focusedField == field && !draft[keyPath: keyPath].isEmpty {
+                    Button {
+                        binding(for: keyPath).wrappedValue = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear")
+                    .accessibilityIdentifier("\(accessibilityIdentifier).clear")
+                }
+            }
 
             fieldValidationMessage(validationMessage)
+            if validationMessage == nil, let note {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(note.text)
+                        .accessibilityIdentifier("\(accessibilityIdentifier).note")
+                    if let detail = note.detail {
+                        Text(detail)
+                            .monospaced()
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("\(accessibilityIdentifier).note.detail")
+                    }
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            }
         }
         .padding(.vertical, 6)
         .contentShape(Rectangle())
@@ -2875,31 +3135,72 @@ struct ConnectionSetupView: View {
         }
     }
 
+    /// A line under a field, and the server's own words under it.
+    private struct FieldNote {
+        let text: String
+        var detail: String?
+    }
+
+    /// Under a backend's path: what the server's last check found wrong there, or, on Automatic, where it
+    /// found the program.
+    private func executablePathNote(for backend: SessionBackend, path: String) -> FieldNote? {
+        if let problem = backendProblems[backend] {
+            return FieldNote(text: problem.pathNote(for: backend), detail: problem.detail)
+        }
+        guard path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let found = foundExecutables[backend]
+        else {
+            return nil
+        }
+        return FieldNote(text: "Using \(found)")
+    }
+
     private func tmuxExecutableInputRow() -> some View {
         textInputRow(
-            title: "Executable Path (Optional)",
-            placeholder: "/absolute/path/to/tmux",
+            title: "tmux Executable Path",
+            placeholder: "Automatic",
             keyPath: \.tmuxExecutablePath,
             field: .tmuxExecutablePath,
-            validationMessage: validation.tmuxExecutablePath,
-            textStyle: .monospaced,
+            validationMessage: tmuxExecutablePathMessage,
+            keyboardType: .URL,
+            note: executablePathNote(for: .tmux, path: draft.tmuxExecutablePath),
+            accessibilityIdentifier: "connection.tmux-executable"
+        )
+    }
+
+    private func herdrExecutableInputRow() -> some View {
+        textInputRow(
+            title: "Herdr Executable Path",
+            placeholder: "Automatic",
+            keyPath: \.herdrExecutablePath,
+            field: .herdrExecutablePath,
+            validationMessage: herdrExecutablePathMessage,
             keyboardType: .URL,
             submitLabel: .go,
-            accessibilityIdentifier: "connection.tmux-executable"
+            note: executablePathNote(for: .herdr, path: draft.herdrExecutablePath),
+            accessibilityIdentifier: "connection.herdr-executable"
         )
     }
 
     private func sessionNameInputRow(title: String) -> some View {
         textInputRow(
             title: title,
-            placeholder: "e.g. main, work",
+            placeholder: draft.backend == .herdr ? SessionBackend.herdr.defaultSessionName : "e.g. main, work",
             keyPath: \.sessionName,
             field: .sessionName,
-            validationMessage: validation.sessionName,
-            textStyle: .monospaced,
+            validationMessage: sessionNameMessage,
             submitLabel: .go,
+            note: sessionNameNote,
             accessibilityIdentifier: "connection.session"
         )
+    }
+
+    /// tmux keeps a name with '.' or ':' with '_' in their place, and that's the name Remux saves.
+    private var sessionNameNote: FieldNote? {
+        guard draft.backend == .tmux else { return nil }
+        let name = draft.sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kept = TmuxSessionName.kept(name)
+        return kept == name ? nil : FieldNote(text: "tmux will name it \(kept).")
     }
 
     private func passwordInputRow(validationMessage: String?) -> some View {
@@ -2928,18 +3229,12 @@ struct ConnectionSetupView: View {
     }
 
     private func tailscaleAuthenticationRow() -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("Tailscale SSH", systemImage: "network")
-                .font(.footnote.weight(.semibold))
-
-            Text(
-                "Uses your tailnet identity without a password or key. " +
-                "If your SSH rule requires a check, Remux will offer to open " +
-                "the verification link in your browser."
-            )
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-        }
+        Text(
+            "Signs in with your Tailscale identity, so you don’t need a password or key. " +
+            "If Tailscale asks you to verify, Remux offers to open the verification page."
+        )
+        .font(.footnote)
+        .foregroundStyle(.secondary)
         .padding(.vertical, 6)
         .accessibilityIdentifier("connection.authentication.tailscale-info")
     }
@@ -2993,6 +3288,9 @@ struct ConnectionSetupView: View {
     }
 
     private var importedPrivateKeyTitle: String {
+        if draft.secureEnclaveKey != nil {
+            return "Secure Enclave key"
+        }
         if !draft.privateKeyFileName.isEmpty {
             return draft.privateKeyFileName
         }
@@ -3007,7 +3305,7 @@ struct ConnectionSetupView: View {
     }
 
     private var privateKeyInspection: SSHPrivateKeyInspection? {
-        try? SSHPrivateKeyInspector.inspect(draft.privateKeyPEM)
+        try? draft.privateKeyCredential.inspect()
     }
 
     private var shouldShowPrivateKeyPassphrase: Bool {
@@ -3021,7 +3319,6 @@ struct ConnectionSetupView: View {
         VStack(alignment: .leading, spacing: 0) {
             privateKeyActionButton(
                 title: "Import private key",
-                subtitle: "Choose a private key file",
                 systemImage: "square.and.arrow.down",
                 accessibilityIdentifier: "connection.private-key.import"
             ) {
@@ -3032,7 +3329,6 @@ struct ConnectionSetupView: View {
 
             privateKeyActionButton(
                 title: "Paste private key",
-                subtitle: "Paste a private key block",
                 systemImage: "doc.on.clipboard",
                 accessibilityIdentifier: "connection.private-key.paste"
             ) {
@@ -3041,9 +3337,21 @@ struct ConnectionSetupView: View {
 
             privateKeyActionDivider()
 
+            if SecureEnclaveSSHKey.isSupported {
+                privateKeyActionButton(
+                    title: "Generate Secure Enclave key",
+                    systemImage: "lock.shield",
+                    accessibilityIdentifier: "connection.private-key.generate-secure-enclave",
+                    showsDeviceKeyInfo: true
+                ) {
+                    generateSecureEnclaveKey()
+                }
+
+                privateKeyActionDivider()
+            }
+
             privateKeyActionButton(
                 title: "Generate ED25519 key",
-                subtitle: "Create a key pair on this device",
                 systemImage: "key.horizontal",
                 accessibilityIdentifier: "connection.private-key.generate"
             ) {
@@ -3071,15 +3379,23 @@ struct ConnectionSetupView: View {
     }
 
     private func privateKeySelectedSummary() -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(importedPrivateKeyTitle)
-                .foregroundStyle(.primary)
-                .lineLimit(1)
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(importedPrivateKeyTitle)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
 
-            Text(importedPrivateKeySubtitle)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                Text(importedPrivateKeySubtitle)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 12)
+
+            if draft.secureEnclaveKey != nil {
+                DeviceKeyInfoButton()
+            }
         }
     }
 
@@ -3087,31 +3403,19 @@ struct ConnectionSetupView: View {
         Button {
             copyPublicKey(inspection.publicKeyLine)
         } label: {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: publicKeyCopyMessage == nil ? "doc.on.doc" : "checkmark")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 22)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Copy public key")
-                        .foregroundStyle(.primary)
-
-                    Text("Add to ~/.ssh/authorized_keys on the server")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+            privateKeyOutcomeLabel(
+                title: "Copy public key",
+                subtitle: "Add to ~/.ssh/authorized_keys on the server",
+                systemImage: "doc.on.doc",
+                outcome: publicKeyCopyMessage.map { message in
+                    PrivateKeyActionOutcome(
+                        message: message,
+                        systemImage: "checkmark",
+                        style: AnyShapeStyle(.secondary),
+                        accessibilityIdentifier: "connection.private-key.copy-status"
+                    )
                 }
-
-                Spacer(minLength: 12)
-
-                if publicKeyCopyMessage != nil {
-                    Text("Copied")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .foregroundStyle(Color.accentColor)
-            .contentShape(Rectangle())
+            )
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("connection.private-key.copy-public")
@@ -3124,6 +3428,18 @@ struct ConnectionSetupView: View {
         } catch {
             target = nil
         }
+        let outcome: PrivateKeyActionOutcome? = if let confirmation = publicKeyInstallConfirmation,
+                                                   let target,
+                                                   confirmation.matches(target) {
+            PrivateKeyActionOutcome(
+                message: confirmation.success.message,
+                systemImage: "checkmark.circle.fill",
+                style: AnyShapeStyle(.green),
+                accessibilityIdentifier: "connection.private-key.install-status"
+            )
+        } else {
+            nil
+        }
 
         return Button {
             dismissKeyboard()
@@ -3134,38 +3450,52 @@ struct ConnectionSetupView: View {
                 setupSessionID: setupSessionID
             )
         } label: {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "square.and.arrow.down.on.square")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 22)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Install on Host")
-                        .foregroundStyle(.primary)
-
-                    Text("Add this public key using a one-time password")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 12)
-
-                if let confirmation = publicKeyInstallConfirmation,
-                   let target,
-                   confirmation.matches(target) {
-                    Label(confirmation.success.message, systemImage: "checkmark.circle.fill")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.green)
-                        .accessibilityIdentifier("connection.private-key.install-status")
-                }
-            }
-            .foregroundStyle(Color.accentColor)
-            .contentShape(Rectangle())
+            privateKeyOutcomeLabel(
+                title: "Install on Server",
+                subtitle: "Add this public key using a one-time password",
+                systemImage: "square.and.arrow.down.on.square",
+                outcome: outcome
+            )
         }
         .buttonStyle(.plain)
         .disabled(isActionInProgress || target == nil || setupSessionID == nil)
         .accessibilityIdentifier("connection.private-key.install")
+    }
+
+    /// Once the row's action has run, its outcome takes the place of the
+    /// icon and the explanatory subtitle.
+    private func privateKeyOutcomeLabel(
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        outcome: PrivateKeyActionOutcome?
+    ) -> some View {
+        let style = outcome?.style ?? AnyShapeStyle(.secondary)
+        return HStack(alignment: .top, spacing: 12) {
+            Image(systemName: outcome?.systemImage ?? systemImage)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(style)
+                .frame(width: 22)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .foregroundStyle(.primary)
+
+                Group {
+                    if let outcome {
+                        Text(outcome.message)
+                            .accessibilityIdentifier(outcome.accessibilityIdentifier)
+                    } else {
+                        Text(subtitle)
+                    }
+                }
+                .font(.footnote)
+                .foregroundStyle(style)
+            }
+
+            Spacer(minLength: 12)
+        }
+        .contentShape(Rectangle())
     }
 
     private func acceptPublicKeyInstallCompletion(
@@ -3209,6 +3539,14 @@ struct ConnectionSetupView: View {
                 Label("Generate New ED25519 Key", systemImage: "key.horizontal")
             }
 
+            if SecureEnclaveSSHKey.isSupported {
+                Button {
+                    generateSecureEnclaveKey()
+                } label: {
+                    Label("Generate Secure Enclave Key", systemImage: "lock.shield")
+                }
+            }
+
             Button(role: .destructive) {
                 removePrivateKey()
             } label: {
@@ -3228,7 +3566,6 @@ struct ConnectionSetupView: View {
                     Text("Import, paste, generate, remove")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
 
                 Spacer(minLength: 12)
@@ -3271,39 +3608,39 @@ struct ConnectionSetupView: View {
         }
     }
 
+    /// `showsDeviceKeyInfo` adds the info button about keys made on this device, apart from the row's own tap.
     private func privateKeyActionButton(
         title: String,
-        subtitle: String,
         systemImage: String,
         accessibilityIdentifier: String,
         isDestructive: Bool = false,
+        showsDeviceKeyInfo: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: systemImage)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(isDestructive ? Color.red : Color.secondary)
-                    .frame(width: 22)
+        HStack(spacing: 0) {
+            Button(action: action) {
+                HStack(spacing: 12) {
+                    Image(systemName: systemImage)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(isDestructive ? Color.red : Color.secondary)
+                        .frame(width: 22)
 
-                VStack(alignment: .leading, spacing: 3) {
                     Text(title)
                         .foregroundStyle(isDestructive ? Color.red : Color.primary)
                         .lineLimit(1)
 
-                    Text(subtitle)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    Spacer(minLength: 12)
                 }
-
-                Spacer(minLength: 12)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(accessibilityIdentifier)
+
+            if showsDeviceKeyInfo {
+                DeviceKeyInfoButton()
+            }
         }
-        .padding(.vertical, 6)
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(accessibilityIdentifier)
     }
 
     private func privateKeyActionDivider() -> some View {
@@ -3348,6 +3685,7 @@ struct ConnectionSetupView: View {
             publicKeyCopyMessage = nil
             onChange { draft in
                 draft.authenticationKind = .privateKey
+                draft.secureEnclaveKey = nil
                 draft.privateKeyPEM = inspection.normalizedPEM
                 draft.privateKeyFileName = url.lastPathComponent
                 draft.privateKeyPassphrase = ""
@@ -3366,6 +3704,7 @@ struct ConnectionSetupView: View {
         publicKeyCopyMessage = nil
         Haptic.tap()
         onChange { draft in
+            draft.secureEnclaveKey = nil
             draft.privateKeyPEM = ""
             draft.privateKeyFileName = ""
             draft.privateKeyPassphrase = ""
@@ -3386,6 +3725,7 @@ struct ConnectionSetupView: View {
             Haptic.tap()
             onChange { draft in
                 draft.authenticationKind = .privateKey
+                draft.secureEnclaveKey = nil
                 draft.privateKeyPEM = inspection.normalizedPEM
                 draft.privateKeyFileName = "Pasted private key"
                 draft.privateKeyPassphrase = ""
@@ -3400,6 +3740,25 @@ struct ConnectionSetupView: View {
         }
     }
 
+    private func generateSecureEnclaveKey() {
+        do {
+            let key = try SecureEnclaveSSHKey.generate()
+            privateKeyImportError = nil
+            publicKeyCopyMessage = nil
+            onChange { draft in
+                draft.authenticationKind = .privateKey
+                draft.privateKeyPEM = ""
+                draft.privateKeyPassphrase = ""
+                draft.privateKeyFileName = ""
+                draft.secureEnclaveKey = key
+            }
+            Haptic.tap()
+        } catch {
+            privateKeyImportError = error.localizedDescription
+            Haptic.error()
+        }
+    }
+
     private func generatePrivateKey() {
         let generated = SSHPrivateKeyInspector.generateEd25519()
         privateKeyImportError = nil
@@ -3407,6 +3766,7 @@ struct ConnectionSetupView: View {
         Haptic.tap()
         onChange { draft in
             draft.authenticationKind = .privateKey
+            draft.secureEnclaveKey = nil
             draft.privateKeyPEM = generated.privateKeyPEM
             draft.privateKeyFileName = "Generated ED25519 key"
             draft.privateKeyPassphrase = ""
@@ -3415,7 +3775,7 @@ struct ConnectionSetupView: View {
 
     private func copyPublicKey(_ publicKeyLine: String) {
         UIPasteboard.general.string = publicKeyLine
-        publicKeyCopyMessage = "Public key copied"
+        publicKeyCopyMessage = "Copied"
         Haptic.tap()
     }
 
@@ -3485,6 +3845,69 @@ private func dismissKeyboard() {
     )
 }
 
+private extension View {
+    /// Runs `action` when someone pulls down this sheet while `interactiveDismissDisabled` holds it, so the sheet can
+    /// ask what to do, as iOS's own forms do. SwiftUI only reports dismissals that happen.
+    func onSheetDismissAttempt(_ action: @escaping () -> Void) -> some View {
+        background(SheetDismissAttemptObserver(action: action))
+    }
+}
+
+/// UIKit tells a sheet's presentation controller delegate about a refused pull. SwiftUI owns that delegate, so the
+/// observer puts a proxy in front of it that reports the attempt and passes every other call on, which keeps SwiftUI's
+/// own handling, such as running the sheet's `onDismiss`.
+private struct SheetDismissAttemptObserver: UIViewControllerRepresentable {
+    let action: () -> Void
+
+    func makeUIViewController(context: Context) -> Observer {
+        let observer = Observer()
+        observer.proxy.onAttempt = action
+        return observer
+    }
+
+    func updateUIViewController(_ observer: Observer, context: Context) {
+        observer.proxy.onAttempt = action
+    }
+
+    final class Observer: UIViewController {
+        /// Kept here: the presentation controller holds its delegate weakly.
+        let proxy = DismissAttemptProxy()
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            // The sheet's presentation controller belongs to the outermost controller of its content.
+            var root: UIViewController = self
+            while let parent = root.parent {
+                root = parent
+            }
+            guard let presentation = root.presentationController,
+                  !(presentation.delegate is DismissAttemptProxy)
+            else { return }
+            // Set first, so the proxy already answers for SwiftUI's delegate when UIKit first asks it.
+            proxy.forwardee = presentation.delegate
+            presentation.delegate = proxy
+        }
+    }
+
+    final class DismissAttemptProxy: NSObject, UIAdaptivePresentationControllerDelegate {
+        weak var forwardee: (any UIAdaptivePresentationControllerDelegate)?
+        var onAttempt: () -> Void = {}
+
+        func presentationControllerDidAttemptToDismiss(_ presentationController: UIPresentationController) {
+            onAttempt()
+            forwardee?.presentationControllerDidAttemptToDismiss?(presentationController)
+        }
+
+        override func responds(to selector: Selector!) -> Bool {
+            super.responds(to: selector) || forwardee?.responds(to: selector) == true
+        }
+
+        override func forwardingTarget(for selector: Selector!) -> Any? {
+            forwardee?.responds(to: selector) == true ? forwardee : super.forwardingTarget(for: selector)
+        }
+    }
+}
+
 private struct FailureView: View {
     let message: String
 
@@ -3497,5 +3920,17 @@ private struct FailureView: View {
                 .multilineTextAlignment(.center)
         }
         .padding()
+    }
+}
+
+private extension View {
+    /// The form's key action uses the prominent style iOS 26 gives confirmation buttons.
+    @ViewBuilder
+    func prominentConfirmationStyle() -> some View {
+        if #available(iOS 26.0, *) {
+            buttonStyle(.glassProminent)
+        } else {
+            fontWeight(.semibold)
+        }
     }
 }

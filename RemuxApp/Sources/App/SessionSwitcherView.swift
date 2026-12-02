@@ -2,10 +2,17 @@ import SwiftUI
 
 struct ActiveSessionSwitcherItem: Identifiable, Equatable {
     let id: SavedWorkspace.ID
+    let backend: SessionBackend
     let sessionName: String
     let serverName: String
     let runtimeState: TerminalRuntimeState
     let isSelected: Bool
+
+    /// Whether the session's row marks it as the one the user is in, as a list marks its current choice. A
+    /// session open over its workspaces leaves the mark to the workspace the user is in.
+    func showsCheckmark(disclosure: Bool?) -> Bool {
+        isSelected && disclosure != true
+    }
 }
 
 struct RemoteSessionIdentity: Hashable {
@@ -16,13 +23,20 @@ struct RemoteSessionIdentity: Hashable {
 struct AvailableSessionSwitcherItem: Identifiable, Equatable {
     let id: RemoteSessionIdentity
     let serverName: String
+    /// Herdr lists stopped sessions too; opening one starts it.
+    let isRunning: Bool
+    /// Why Herdr can't reach the session, which then isn't offered.
+    var unavailableReason: String? = nil
 }
 
 struct RecentSessionSwitcherItem: Identifiable, Equatable {
     let id: SavedWorkspace.ID
+    let backend: SessionBackend
     let sessionName: String
     let serverName: String
     let lastOpenedAt: Date
+    /// Why the session can't be opened, as its server's newest list says.
+    var unavailableReason: String? = nil
 }
 
 struct SessionSwitcherProjection: Equatable {
@@ -31,6 +45,8 @@ struct SessionSwitcherProjection: Equatable {
     let activeSessions: [ActiveSessionSwitcherItem]
     let availableSessions: [AvailableSessionSwitcherItem]
     let recentSessions: [RecentSessionSwitcherItem]
+    /// Servers none of whose sessions could be listed: a host key to review, or a failed check.
+    let uncheckedServerIDs: Set<SavedServer.ID>
 
     var inlineAvailableSessions: [AvailableSessionSwitcherItem] {
         Array(availableSessions.prefix(Self.maximumInlineAvailableSessionCount))
@@ -40,16 +56,14 @@ struct SessionSwitcherProjection: Equatable {
         availableSessions.count - inlineAvailableSessions.count
     }
 
-    func availableSessionNames(on serverID: SavedServer.ID) -> [String] {
-        availableSessions.compactMap { session in
-            session.id.serverID == serverID ? session.id.locator.name : nil
-        }
+    func availableSessions(on serverID: SavedServer.ID) -> [AvailableSessionSwitcherItem] {
+        availableSessions.filter { $0.id.serverID == serverID }
     }
 
     init(
         snapshot: ConnectionLibrarySnapshot,
         activeSessions: [ActiveTerminalSession],
-        discoveryStates: [SavedServer.ID: TmuxSessionDiscoveryState] = [:],
+        discoveries: [SavedServer.ID: ServerSessionDiscovery] = [:],
         selectedSessionID: SavedWorkspace.ID?
     ) {
         self.activeSessions = RemuxActiveSessionCollection
@@ -57,6 +71,7 @@ struct SessionSwitcherProjection: Equatable {
             .map { session in
                 ActiveSessionSwitcherItem(
                     id: session.id,
+                    backend: session.target.workspace.backend,
                     sessionName: session.target.workspace.sessionName,
                     serverName: session.target.server.displayName,
                     runtimeState: session.runtimeState,
@@ -76,9 +91,9 @@ struct SessionSwitcherProjection: Equatable {
         self.recentSessions = snapshot
             .recentWorkspaces(excluding: activeWorkspaceIDs)
             .filter {
-                TmuxSessionReconciliation.includesSavedWorkspace(
+                SessionReconciliation.includesSavedWorkspace(
                     $0,
-                    discoveryStates: discoveryStates
+                    discoveries: discoveries
                 )
             }
             .compactMap { workspace in
@@ -95,29 +110,42 @@ struct SessionSwitcherProjection: Equatable {
                 }
                 return RecentSessionSwitcherItem(
                     id: workspace.id,
+                    backend: workspace.backend,
                     sessionName: workspace.sessionName,
                     serverName: server.displayName,
-                    lastOpenedAt: workspace.lastOpenedAt
+                    lastOpenedAt: workspace.lastOpenedAt,
+                    unavailableReason: discoveries[workspace.serverID]?.unavailableReason(of: workspace.locator)
                 )
             }
 
         self.availableSessions = snapshot.servers
             .flatMap { server in
-                discoveryStates[server.id]?.sessionNames.sorted {
-                    $0.localizedStandardCompare($1) == .orderedAscending
-                }.map { sessionName in
-                    AvailableSessionSwitcherItem(
-                        id: RemoteSessionIdentity(
-                            serverID: server.id,
-                            locator: SessionLocator(backend: .tmux, name: sessionName)
-                        ),
-                        serverName: server.displayName
-                    )
-                } ?? []
+                let discovery = discoveries[server.id] ?? .idle
+                return [SessionBackend.tmux, .herdr]
+                    .flatMap { backend in
+                        discovery[backend].sessions.map { session in
+                            let locator = SessionLocator(backend: backend, name: session.name)
+                            return AvailableSessionSwitcherItem(
+                                id: RemoteSessionIdentity(serverID: server.id, locator: locator),
+                                serverName: server.displayName,
+                                isRunning: session.isRunning,
+                                unavailableReason: discovery.unavailableReason(of: locator)
+                            )
+                        }
+                    }
+                    .sorted { lhs, rhs in
+                        let order = lhs.id.locator.name.localizedStandardCompare(rhs.id.locator.name)
+                        guard order == .orderedSame else { return order == .orderedAscending }
+                        return lhs.id.locator.backend == .tmux && rhs.id.locator.backend == .herdr
+                    }
             }
             .filter {
                 !activeIdentities.contains($0.id) && !recentIdentities.contains($0.id)
             }
+
+        self.uncheckedServerIDs = Set(snapshot.servers.compactMap { server in
+            (discoveries[server.id] ?? .idle).notices.isServerUnchecked ? server.id : nil
+        })
     }
 
     static func orderedServers(
@@ -139,52 +167,72 @@ struct SessionSwitcherView<NewSessionContent: View>: View {
     }
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.ghosttyTerminalChromeStyle) private var chromeStyle
 
     let projection: SessionSwitcherProjection
     let servers: [SavedServer]
     let currentServerID: SavedServer.ID?
     let onSelectActiveSession: (SavedWorkspace.ID) -> Void
     let onResumeSession: (SavedWorkspace.ID) -> Void
-    let onResumeAvailableSession: (SavedServer.ID, String) -> Void
+    let onResumeAvailableSession: (SavedServer.ID, SessionLocator) -> Void
     let onDisconnectSession: (SavedWorkspace.ID) -> Void
     let isCreatingSession: Bool
     let onCreateSession: (SavedServer.ID) -> Bool
     let onCancelCreateSession: () -> Void
     let newSessionContent: () -> NewSessionContent
     let onRefresh: () -> Void
-    let discoveryStates: [SavedServer.ID: TmuxSessionDiscoveryState]
+    let discoveries: [SavedServer.ID: ServerSessionDiscovery]
+    /// An open Herdr session's workspaces, which its row lists under it.
+    let herdrPlaces: (SavedWorkspace.ID) -> HerdrSessionPlaces?
+    let onSelectHerdrWorkspace: (_ herdrWorkspaceID: String, _ bootID: String, _ session: SavedWorkspace.ID) -> Void
+    let onCreateHerdrWorkspace: (SavedWorkspace.ID) -> Void
+    let herdrWorkspaceRenameField: (String, SavedWorkspace.ID) -> TerminalRenameField?
+    let onRenameHerdrWorkspace: (String, String, String, SavedWorkspace.ID) -> Void
+    let herdrWorkspaceCloseConfirmation: (String, SavedWorkspace.ID) -> HerdrCloseConfirmation?
+    let onCloseHerdrWorkspace: (HerdrCloseConfirmation, SavedWorkspace.ID) -> Void
+    let herdrScreen: (SavedWorkspace.ID) -> HerdrTerminalScreenAdapter?
+    /// An open Herdr session's agents, which its row follows as they change.
+    let herdrAgents: (SavedWorkspace.ID) -> HerdrAgentPresentation?
 
     @State private var path: [Route] = []
     @State private var showsAllRecentSessions = false
+    /// Herdr sessions opened or closed by hand; otherwise only the session on screen lists its workspaces.
+    @State private var herdrDisclosures: [SavedWorkspace.ID: Bool] = [:]
+    @State private var renamePrompt: TerminalRenamePrompt?
+    @State private var renameName = ""
+    @State private var workspaceClose: (session: SavedWorkspace.ID, confirmation: HerdrCloseConfirmation)?
 
     var body: some View {
         NavigationStack(path: $path) {
-            sessionList
+            sheetContent
                 .navigationDestination(for: Route.self) { route in
-                    switch route {
-                    case .chooseServer:
-                        NewSessionServerPickerView(
-                            servers: SessionSwitcherProjection.orderedServers(
-                                servers,
-                                currentServerID: currentServerID
-                            ),
-                            currentServerID: currentServerID,
-                            onSelect: beginNewSession
-                        )
-                    case .availableSessions:
-                        AvailableSessionsBrowserView(
-                            sessions: projection.availableSessions,
-                            isRefreshing: isRefreshing,
-                            failureMessage: failedServerNames.isEmpty
-                                ? nil
-                                : discoveryFailureMessage,
-                            onRefresh: onRefresh,
-                            onSelect: resumeAvailableSession
-                        )
-                    case .newSession:
-                        newSessionContent()
+                    Group {
+                        switch route {
+                        case .chooseServer:
+                            NewSessionServerPickerView(
+                                servers: SessionSwitcherProjection.orderedServers(
+                                    servers,
+                                    currentServerID: currentServerID
+                                ),
+                                currentServerID: currentServerID,
+                                onSelect: beginNewSession
+                            )
+                        case .availableSessions:
+                            AvailableSessionsBrowserView(
+                                sessions: projection.availableSessions,
+                                isRefreshing: isRefreshing,
+                                failureMessage: failedServerNames.isEmpty
+                                    ? nil
+                                    : discoveryFailureMessage,
+                                onRefresh: onRefresh,
+                                onSelect: resumeAvailableSession
+                            )
+                        case .newSession:
+                            newSessionContent()
+                        }
                     }
+                    // A pushed page shows the sheet's own surface, as the Sessions page does; otherwise iOS lays a
+                    // page background over it that is lighter than the sheet at half height.
+                    .containerBackground(.clear, for: .navigation)
                 }
         }
         .onChange(of: path) { previousPath, path in
@@ -192,91 +240,26 @@ struct SessionSwitcherView<NewSessionContent: View>: View {
                   !path.contains(.newSession) else { return }
             onCancelCreateSession()
         }
+        // A pull closes the sheet, and with it New Session, which ends the setup as going back does. The sheet holds
+        // only while Start is creating the session, since the setup can't be cancelled until that finishes.
         .interactiveDismissDisabled(isCreatingSession)
+        .terminalRenameAlert($renamePrompt, name: $renameName)
+        .ghosttyCloseConfirmationDialog(workspaceCloseQuestion)
+        .overlay(alignment: .bottom) {
+            if let current = projection.activeSessions.first(where: \.isSelected), let screen = herdrScreen(current.id) {
+                HerdrCommandFailureReader(screen: screen)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, TerminalSelectionSheetLayout.actionBarHeight + 20)
+            }
+        }
         .presentationDetents([.medium, .large])
         .presentationContentInteraction(.resizes)
         .presentationDragIndicator(.visible)
         .accessibilityIdentifier("terminal.sessions.sheet")
     }
 
-    private var sessionList: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TerminalSelectionSheetContextLabel(text: sessionCountSummary)
-                .padding(.horizontal, 16)
-
-            List {
-                Section {
-                    ForEach(projection.activeSessions) { session in
-                        activeSessionRow(session)
-                    }
-                } header: {
-                    SessionSwitcherSectionHeader(title: "Active")
-                }
-
-                if !projection.recentSessions.isEmpty {
-                    Section {
-                        ForEach(visibleRecentSessions) { session in
-                            recentSessionRow(session)
-                        }
-
-                        if projection.recentSessions.count > Self.collapsedRecentSessionCount {
-                            Button {
-                                withAnimation(.snappy) {
-                                    showsAllRecentSessions.toggle()
-                                }
-                            } label: {
-                                DisclosureRowLabel(
-                                    title: showsAllRecentSessions
-                                        ? "Show fewer"
-                                        : "Show more",
-                                    systemImage: showsAllRecentSessions
-                                        ? "chevron.up"
-                                        : "chevron.down"
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .sessionSwitcherListRow(
-                                accessibilityIdentifier: "terminal.sessions.recent-toggle"
-                            )
-                        }
-                    } header: {
-                        SessionSwitcherSectionHeader(title: "Recent")
-                    }
-                }
-
-                if !servers.isEmpty {
-                    Section {
-                        discoveryStatusRows
-                        ForEach(projection.inlineAvailableSessions) { session in
-                            availableSessionRow(session)
-                        }
-                        if projection.hiddenAvailableSessionCount > 0 {
-                            availableSessionsBrowserRow
-                        }
-                    } header: {
-                        availableSessionsHeader
-                    }
-                }
-            }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .animation(.snappy, value: projection.activeSessions.map(\.id))
-            .animation(.snappy, value: projection.availableSessions.map(\.id))
-            .animation(.snappy, value: projection.recentSessions.map(\.id))
-            .accessibilityIdentifier("terminal.sessions.list")
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            TerminalSelectionSheetActionButton(
-                title: "New Session…",
-                systemName: "plus",
-                accessibilityIdentifier: "terminal.sessions.new",
-                action: newSessionAction
-            )
-            .frame(height: TerminalSelectionSheetLayout.actionBarHeight)
-            .padding(.horizontal, 16)
-            .padding(.top, TerminalSelectionSheetLayout.contentToActionsSpacing)
-            .padding(.bottom, TerminalSelectionSheetLayout.actionsBottomPadding)
-        }
+    private var sheetContent: some View {
+        sessionList
         .navigationTitle("Sessions")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
@@ -291,6 +274,87 @@ struct SessionSwitcherView<NewSessionContent: View>: View {
                 .accessibilityLabel("Close Sessions")
                 .accessibilityIdentifier("terminal.sessions.close")
             }
+        }
+    }
+
+    private var sessionList: some View {
+        List {
+            Section {
+                ForEach(projection.activeSessions) { session in
+                    if session.backend == .herdr, let places = herdrPlaces(session.id) {
+                        HerdrOutlineReader(places: places) { outline in
+                            activeSessionRows(session, outline: outline)
+                        }
+                    } else {
+                        activeSessionRows(session, outline: nil)
+                    }
+                }
+            } header: {
+                SessionSwitcherSectionHeader(title: "Active")
+            }
+
+            if !projection.recentSessions.isEmpty {
+                Section {
+                    ForEach(visibleRecentSessions) { session in
+                        recentSessionRow(session)
+                    }
+
+                    if projection.recentSessions.count > Self.collapsedRecentSessionCount {
+                        Button {
+                            withAnimation(.snappy) {
+                                showsAllRecentSessions.toggle()
+                            }
+                        } label: {
+                            DisclosureRowLabel(
+                                title: showsAllRecentSessions
+                                    ? "Show fewer"
+                                    : "Show more",
+                                systemImage: showsAllRecentSessions
+                                    ? "chevron.up"
+                                    : "chevron.down"
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .sessionSwitcherListRow(
+                            accessibilityIdentifier: "terminal.sessions.recent-toggle"
+                        )
+                    }
+                } header: {
+                    SessionSwitcherSectionHeader(title: "Recent")
+                }
+            }
+
+            if !servers.isEmpty {
+                Section {
+                    discoveryStatusRows
+                    ForEach(projection.inlineAvailableSessions) { session in
+                        availableSessionRow(session)
+                    }
+                    if projection.hiddenAvailableSessionCount > 0 {
+                        availableSessionsBrowserRow
+                    }
+                } header: {
+                    availableSessionsHeader
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .animation(.snappy, value: projection.activeSessions.map(\.id))
+        .animation(.snappy, value: projection.availableSessions.map(\.id))
+        .animation(.snappy, value: projection.recentSessions.map(\.id))
+        .accessibilityIdentifier("terminal.sessions.list")
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            TerminalSelectionSheetActionButton(
+                title: "New Session…",
+                systemName: "plus",
+                accessibilityIdentifier: "terminal.sessions.new",
+                action: newSessionAction
+            )
+            .frame(height: TerminalSelectionSheetLayout.actionBarHeight)
+            .padding(.horizontal, 16)
+            .padding(.top, TerminalSelectionSheetLayout.contentToActionsSpacing)
+            .padding(.bottom, TerminalSelectionSheetLayout.actionsBottomPadding)
         }
     }
 
@@ -323,43 +387,161 @@ struct SessionSwitcherView<NewSessionContent: View>: View {
         }
     }
 
-    private var sessionCountSummary: String {
-        let count = projection.activeSessions.count
-            + projection.availableSessions.count
-            + projection.recentSessions.count
-        return count == 1 ? "1 session" : "\(count) sessions"
-    }
-
     private var visibleRecentSessions: [RecentSessionSwitcherItem] {
         guard !showsAllRecentSessions else { return projection.recentSessions }
         return Array(projection.recentSessions.prefix(Self.collapsedRecentSessionCount))
     }
 
-    private func activeSessionRow(_ session: ActiveSessionSwitcherItem) -> some View {
+    /// A Herdr session that has listed its workspaces opens and closes over them, with New Workspace
+    /// under each; picking one goes there.
+    @ViewBuilder
+    private func activeSessionRows(_ session: ActiveSessionSwitcherItem, outline: HerdrSessionOutline?) -> some View {
+        let workspaces = outline?.workspaces ?? []
+        let isExpanded = herdrDisclosures[session.id] ?? session.isSelected
+        activeSessionRow(session, disclosure: workspaces.isEmpty ? nil : isExpanded)
+        if let outline, !workspaces.isEmpty, isExpanded {
+            let agents = herdrAgents(session.id)
+            ForEach(workspaces) { workspace in
+                herdrWorkspaceRow(
+                    workspace,
+                    isCurrent: session.isSelected && workspace.id == outline.focusedWorkspaceID,
+                    agentStatus: agents?.status(ofWorkspace: workspace.id),
+                    isStale: session.runtimeState != .connected,
+                    sessionID: session.id,
+                    bootID: outline.bootID
+                ) {
+                    onSelectHerdrWorkspace(workspace.id, outline.bootID, session.id)
+                }
+            }
+            newHerdrWorkspaceRow(session)
+        }
+    }
+
+    private func activeSessionRow(_ session: ActiveSessionSwitcherItem, disclosure: Bool?) -> some View {
         Button {
-            Haptic.selection()
-            onSelectActiveSession(session.id)
-            dismiss()
+            if let disclosure {
+                Haptic.tap()
+                withAnimation(.snappy) { herdrDisclosures[session.id] = !disclosure }
+            } else {
+                Haptic.selection()
+                onSelectActiveSession(session.id)
+                dismiss()
+            }
         } label: {
             ActiveSessionSwitcherRow(
                 session: session,
-                chromeStyle: chromeStyle
+                disclosure: disclosure,
+                agentStatus: herdrAgents(session.id)?.status
             )
         }
         .buttonStyle(.plain)
         .sessionSwitcherListRow(accessibilityIdentifier: "terminal.sessions.active-session")
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
+            // Red, but not a destructive action: the session keeps running on its server, and a destructive
+            // action has the list take the swiped row out by itself, one row, while a Herdr session leaves
+            // with its workspaces' rows as well and the list then stops the app over the count.
+            Button {
                 Haptic.warning()
                 onDisconnectSession(session.id)
             } label: {
                 Label("Disconnect", systemImage: "bolt.slash")
             }
+            .tint(.red)
             .accessibilityIdentifier("terminal.sessions.disconnect")
         }
         .accessibilityAction(named: Text("Disconnect from Remux")) {
             onDisconnectSession(session.id)
         }
+    }
+
+    private func herdrWorkspaceRow(
+        _ workspace: HerdrSessionOutline.Workspace,
+        isCurrent: Bool,
+        agentStatus: TerminalAgentStatus?,
+        isStale: Bool,
+        sessionID: SavedWorkspace.ID,
+        bootID: String,
+        open: @escaping () -> Void
+    ) -> some View {
+        Button {
+            Haptic.selection()
+            dismiss()
+            open()
+        } label: {
+            HerdrWorkspaceSwitcherRow(
+                workspace: workspace,
+                isCurrent: isCurrent,
+                agentStatus: agentStatus,
+                isStale: isStale
+            )
+        }
+        .buttonStyle(.plain)
+        .sessionSwitcherListRow(accessibilityIdentifier: "terminal.sessions.herdr-workspace")
+        .contextMenu {
+            workspaceActions(workspace, sessionID: sessionID, bootID: bootID, isStale: isStale)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            workspaceActions(workspace, sessionID: sessionID, bootID: bootID, isStale: isStale)
+        }
+    }
+
+    @ViewBuilder
+    private func workspaceActions(
+        _ workspace: HerdrSessionOutline.Workspace,
+        sessionID: SavedWorkspace.ID,
+        bootID: String,
+        isStale: Bool
+    ) -> some View {
+        if !isStale, let field = herdrWorkspaceRenameField(workspace.id, sessionID) {
+            Button {
+                Haptic.tap()
+                renameName = field.name
+                renamePrompt = TerminalRenamePrompt(
+                    title: "Rename Workspace", placeholder: field.placeholder, allowsEmpty: false
+                ) { name in onRenameHerdrWorkspace(workspace.id, name, bootID, sessionID) }
+            } label: {
+                Label("Rename", systemImage: "pencil")
+            }
+            .accessibilityIdentifier("terminal.workspace.rename.\(workspace.id)")
+
+            Button(role: .destructive) {
+                guard let confirmation = herdrWorkspaceCloseConfirmation(workspace.id, sessionID) else { return }
+                Haptic.warning()
+                workspaceClose = (sessionID, confirmation)
+            } label: {
+                Label("Close", systemImage: "xmark")
+            }
+            .accessibilityIdentifier("terminal.workspace.remove.\(workspace.id)")
+        }
+    }
+
+    private var workspaceCloseQuestion: GhosttyCloseQuestion? {
+        workspaceClose.map { close in
+            GhosttyCloseQuestion(
+                confirmation: close.confirmation.dialog,
+                confirmIdentifier: "terminal.workspace.remove.confirm"
+            ) { agreed in
+                if agreed { onCloseHerdrWorkspace(close.confirmation, close.session) }
+                workspaceClose = nil
+            }
+        }
+    }
+
+    private func newHerdrWorkspaceRow(_ session: ActiveSessionSwitcherItem) -> some View {
+        Button {
+            Haptic.tap()
+            dismiss()
+            onCreateHerdrWorkspace(session.id)
+        } label: {
+            Label("New Workspace", systemImage: "plus")
+                .font(.body)
+                .foregroundStyle(RemuxAccent.fill)
+                .padding(.leading, HerdrWorkspaceSwitcherRow.leadingInset)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sessionSwitcherListRow(accessibilityIdentifier: "terminal.sessions.herdr-workspace.new")
     }
 
     private func availableSessionRow(_ session: AvailableSessionSwitcherItem) -> some View {
@@ -369,6 +551,7 @@ struct SessionSwitcherView<NewSessionContent: View>: View {
             AvailableSessionSwitcherRow(session: session)
         }
         .buttonStyle(.plain)
+        .disabled(session.unavailableReason != nil)
         .sessionSwitcherListRow(accessibilityIdentifier: "terminal.sessions.available-session")
     }
 
@@ -419,7 +602,7 @@ struct SessionSwitcherView<NewSessionContent: View>: View {
     private func resumeAvailableSession(_ session: AvailableSessionSwitcherItem) {
         Haptic.selection()
         dismiss()
-        onResumeAvailableSession(session.id.serverID, session.id.locator.name)
+        onResumeAvailableSession(session.id.serverID, session.id.locator)
     }
 
     private func recentSessionRow(_ session: RecentSessionSwitcherItem) -> some View {
@@ -431,6 +614,7 @@ struct SessionSwitcherView<NewSessionContent: View>: View {
             RecentSessionSwitcherRow(session: session)
         }
         .buttonStyle(.plain)
+        .disabled(session.unavailableReason != nil)
         .sessionSwitcherListRow(accessibilityIdentifier: "terminal.sessions.recent-session")
     }
 
@@ -453,30 +637,25 @@ struct SessionSwitcherView<NewSessionContent: View>: View {
         path.append(.newSession)
     }
 
-    private var serverDiscoveryStates: [(SavedServer, TmuxSessionDiscoveryState)] {
-        servers.map { ($0, discoveryStates[$0.id] ?? .idle) }
-    }
-
     private var isRefreshing: Bool {
-        serverDiscoveryStates.contains { $0.1.isLoading }
+        servers.contains { (discoveries[$0.id] ?? .idle).isLoading }
     }
 
     private var failedServerNames: [String] {
-        serverDiscoveryStates.compactMap { server, state in
-            guard case .failed = state.phase else { return nil }
-            return server.displayName
+        servers.compactMap { server in
+            projection.uncheckedServerIDs.contains(server.id) ? server.displayName : nil
         }
     }
 
     private var hasUndiscoveredServer: Bool {
-        serverDiscoveryStates.contains { $0.1.phase == .idle }
+        servers.contains { (discoveries[$0.id] ?? .idle).hasIdleBackend }
     }
 
     @ViewBuilder
     private var discoveryStatusRows: some View {
         if isRefreshing {
             discoveryStatusRow(
-                "Looking for tmux sessions…",
+                "Looking for sessions…",
                 systemImage: "arrow.clockwise"
             )
         } else if !failedServerNames.isEmpty {
@@ -487,7 +666,7 @@ struct SessionSwitcherView<NewSessionContent: View>: View {
         } else if projection.availableSessions.isEmpty,
                   hasUndiscoveredServer {
             discoveryStatusRow(
-                "Refresh to find tmux sessions",
+                "Refresh to find sessions",
                 systemImage: "arrow.clockwise"
             )
         } else if projection.availableSessions.isEmpty {
@@ -515,7 +694,7 @@ struct SessionSwitcherView<NewSessionContent: View>: View {
     }
 }
 
-private struct SessionSwitcherSectionHeader: View {
+struct SessionSwitcherSectionHeader: View {
     let title: String
 
     var body: some View {
@@ -526,27 +705,55 @@ private struct SessionSwitcherSectionHeader: View {
     }
 }
 
+/// Observes a Herdr session's places, so only its rows follow its workspaces.
+private struct HerdrOutlineReader<Content: View>: View {
+    @ObservedObject var places: HerdrSessionPlaces
+    @ViewBuilder let content: (HerdrSessionOutline?) -> Content
+
+    var body: some View {
+        content(places.outline)
+    }
+}
+
+/// Workspace commands leave Sessions open, so it observes the same notice as the terminal and its pickers.
+private struct HerdrCommandFailureReader: View {
+    @ObservedObject var screen: HerdrTerminalScreenAdapter
+
+    var body: some View {
+        if case .commandFailure(let message) = screen.terminalScreenPresentationProjection.statusOverlay {
+            GhosttySelectionSheetFailureBanner(message: message, accessibilityIdentifier: "terminal.sessions.failure")
+                .accessibilityElement(children: .combine)
+        }
+    }
+}
+
 private struct ActiveSessionSwitcherRow: View {
     let session: ActiveSessionSwitcherItem
-    let chromeStyle: GhosttyTerminalChromeStyle
+    /// Whether the rows under it are open, for a session that lists its places.
+    let disclosure: Bool?
+    /// The session's most urgent agent, for a session that reports agents.
+    let agentStatus: TerminalAgentStatus?
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "terminal")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(
-                    session.isSelected
-                        ? chromeStyle.accent
-                        : TerminalSelectionSheetPalette.secondary
-                )
-                .frame(width: 28, height: 32)
+            SessionBackendLogo(backend: session.backend, size: 28)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(session.sessionName)
-                    .font(.headline)
-                    .foregroundStyle(TerminalSelectionSheetPalette.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                HStack(spacing: 7) {
+                    Text(session.sessionName)
+                        .font(.headline)
+                        .foregroundStyle(TerminalSelectionSheetPalette.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if let agentStatus {
+                        TerminalAgentDot(
+                            status: agentStatus,
+                            size: 9,
+                            isStale: session.runtimeState != .connected
+                        )
+                    }
+                }
 
                 HStack(spacing: 6) {
                     Text(session.serverName)
@@ -564,10 +771,18 @@ private struct ActiveSessionSwitcherRow: View {
 
             Spacer(minLength: 8)
 
-            if session.isSelected {
+            if session.showsCheckmark(disclosure: disclosure) {
                 Image(systemName: "checkmark")
                     .font(.body.weight(.semibold))
-                    .foregroundStyle(chromeStyle.accent)
+                    .foregroundStyle(RemuxAccent.fill)
+                    .accessibilityHidden(true)
+            }
+
+            if let disclosure {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(TerminalSelectionSheetPalette.tertiary)
+                    .rotationEffect(.degrees(disclosure ? 90 : 0))
                     .accessibilityHidden(true)
             }
         }
@@ -575,13 +790,77 @@ private struct ActiveSessionSwitcherRow: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)
+        .accessibilityValue(disclosure.map { $0 ? "Expanded" : "Collapsed" } ?? "")
         .accessibilityAddTraits(session.isSelected ? [.isSelected, .isButton] : .isButton)
     }
 
     private var accessibilityLabel: String {
         let status = TerminalRuntimeStatusPresentation.projection(for: session.runtimeState).label
+        let agent = agentStatus.map { ", agent \($0.word)" } ?? ""
         let current = session.isSelected ? ", current session" : ""
-        return "\(session.sessionName), \(session.serverName), \(status)\(current)"
+        return "\(session.sessionName), \(session.serverName), \(status)\(agent)\(current)"
+    }
+}
+
+/// A Herdr workspace under its session's row, lined up with the session's name. Its most urgent agent's
+/// dot comes before its name, as in Herdr's sidebar, in the margin, so the names stay lined up whichever
+/// workspaces have agents.
+private struct HerdrWorkspaceSwitcherRow: View {
+    /// The session row's logo and the space after it.
+    static let leadingInset: CGFloat = 40
+    private static let dotSize: CGFloat = 9
+    private static let dotSpacing: CGFloat = 7
+
+    let workspace: HerdrSessionOutline.Workspace
+    let isCurrent: Bool
+    let agentStatus: TerminalAgentStatus?
+    /// The session isn't connected, so the agents' state may be out of date.
+    let isStale: Bool
+
+    private var tabCount: String {
+        workspace.tabs.count == 1 ? "1 tab" : "\(workspace.tabs.count) tabs"
+    }
+
+    private var accessibilityLabel: String {
+        let agent = agentStatus.map { ", agent \($0.word)" } ?? ""
+        return "Workspace \(workspace.label), \(tabCount)\(agent)\(isCurrent ? ", current workspace" : "")"
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(workspace.label)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(TerminalSelectionSheetPalette.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .overlay(alignment: .leading) {
+                        if let agentStatus {
+                            TerminalAgentDot(status: agentStatus, size: Self.dotSize, isStale: isStale)
+                                .offset(x: -(Self.dotSize + Self.dotSpacing))
+                        }
+                    }
+
+                Text(tabCount)
+                    .font(.footnote)
+                    .foregroundStyle(TerminalSelectionSheetPalette.secondary)
+            }
+
+            Spacer(minLength: 8)
+
+            if isCurrent {
+                Image(systemName: "checkmark")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(RemuxAccent.fill)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.leading, Self.leadingInset)
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(isCurrent ? [.isSelected, .isButton] : .isButton)
     }
 }
 
@@ -589,12 +868,24 @@ private struct AvailableSessionSwitcherRow: View {
     let session: AvailableSessionSwitcherItem
     var showsServerName = true
 
+    /// The logo tells tmux from Herdr; a Herdr session can be listed while stopped, or unavailable, as
+    /// Herdr's own list says.
+    private var detail: String? {
+        var parts: [String] = []
+        if session.unavailableReason != nil {
+            parts.append("Unavailable")
+        } else if !session.isRunning {
+            parts.append("Stopped")
+        }
+        if showsServerName {
+            parts.append(session.serverName)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "terminal")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(TerminalSelectionSheetPalette.secondary)
-                .frame(width: 28, height: 32)
+            SessionBackendLogo(backend: session.id.locator.backend, size: 28)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(session.id.locator.name)
@@ -603,11 +894,18 @@ private struct AvailableSessionSwitcherRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
 
-                if showsServerName {
-                    Text(session.serverName)
+                if let detail {
+                    Text(detail)
                         .font(.footnote)
                         .foregroundStyle(TerminalSelectionSheetPalette.secondary)
                         .lineLimit(1)
+                }
+
+                if let reason = session.unavailableReason {
+                    Text(reason)
+                        .font(.footnote)
+                        .foregroundStyle(TerminalSelectionSheetPalette.tertiary)
+                        .lineLimit(2)
                 }
             }
 
@@ -616,10 +914,13 @@ private struct AvailableSessionSwitcherRow: View {
         .frame(minHeight: 52)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(session.id.locator.name), \(session.serverName)")
-        .accessibilityValue("Available")
-        .accessibilityHint("Resume this session")
-        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(
+            ([session.id.locator.name, session.id.locator.backend.displayName] + [detail, session.unavailableReason].compactMap { $0 })
+                .joined(separator: ", ")
+        )
+        .accessibilityValue(session.unavailableReason == nil ? "Available" : "")
+        .accessibilityHint(session.unavailableReason == nil ? "Resume this session" : "")
+        .accessibilityAddTraits(session.unavailableReason == nil ? .isButton : [])
     }
 }
 
@@ -628,10 +929,7 @@ private struct RecentSessionSwitcherRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "terminal")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(TerminalSelectionSheetPalette.secondary)
-                .frame(width: 28, height: 32)
+            SessionBackendLogo(backend: session.backend, size: 28)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(session.sessionName)
@@ -641,6 +939,13 @@ private struct RecentSessionSwitcherRow: View {
                     .truncationMode(.middle)
 
                 HStack(spacing: 6) {
+                    if session.unavailableReason != nil {
+                        Text("Unavailable")
+
+                        Text("·")
+                            .accessibilityHidden(true)
+                    }
+
                     Text(session.serverName)
                         .lineLimit(1)
 
@@ -652,6 +957,13 @@ private struct RecentSessionSwitcherRow: View {
                 .font(.footnote)
                 .foregroundStyle(TerminalSelectionSheetPalette.secondary)
                 .lineLimit(1)
+
+                if let reason = session.unavailableReason {
+                    Text(reason)
+                        .font(.footnote)
+                        .foregroundStyle(TerminalSelectionSheetPalette.tertiary)
+                        .lineLimit(2)
+                }
             }
 
             Spacer(minLength: 8)
@@ -659,10 +971,13 @@ private struct RecentSessionSwitcherRow: View {
         .frame(minHeight: 52)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(session.sessionName), \(session.serverName)")
+        .accessibilityLabel(
+            ([session.sessionName, session.serverName] + [session.unavailableReason.map { "Unavailable, \($0)" }].compactMap { $0 })
+                .joined(separator: ", ")
+        )
         .accessibilityValue(SessionLastOpenedText.value(for: session.lastOpenedAt))
-        .accessibilityHint("Resume this session")
-        .accessibilityAddTraits(.isButton)
+        .accessibilityHint(session.unavailableReason == nil ? "Resume this session" : "")
+        .accessibilityAddTraits(session.unavailableReason == nil ? .isButton : [])
     }
 }
 
@@ -726,6 +1041,7 @@ private struct AvailableSessionsBrowserView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .disabled(session.unavailableReason != nil)
                             .sessionSwitcherListRow(
                                 accessibilityIdentifier: "terminal.sessions.available-result"
                             )
@@ -738,7 +1054,6 @@ private struct AvailableSessionsBrowserView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .containerBackground(.clear, for: .navigation)
         .navigationTitle("Available Sessions")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
@@ -869,7 +1184,7 @@ private struct NewSessionServerPickerView: View {
     }
 }
 
-private extension View {
+extension View {
     func sessionSwitcherListRow(accessibilityIdentifier: String) -> some View {
         self
             .accessibilityIdentifier(accessibilityIdentifier)

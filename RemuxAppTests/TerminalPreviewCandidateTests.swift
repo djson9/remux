@@ -29,24 +29,37 @@ final class TerminalPreviewCandidateTests: XCTestCase {
     }
 
     func testAcceptsLoopbackURLTargets() {
-        let cases: [(String, String, Int, String, String)] = [
-            ("http://localhost:3000", "localhost", 3000, "http", ""),
-            (
-                "http://127.0.0.1:8000/docs/index.html?x=1",
-                "127.0.0.1", 8000, "http", "/docs/index.html?x=1"
-            ),
-            ("https://localhost:8443/", "localhost", 8443, "https", "/"),
-            ("http://0.0.0.0:5173/", "127.0.0.1", 5173, "http", "/"),
-            ("http://[::1]:9000", "::1", 9000, "http", ""),
-            ("localhost:3000", "localhost", 3000, "http", ""),
-            ("127.0.0.1:8000/health", "127.0.0.1", 8000, "http", "/health"),
+        let cases: [(String, String, Int)] = [
+            ("http://localhost:3000", "localhost", 3000),
+            ("http://127.0.0.1:8000/docs/index.html?x=1", "127.0.0.1", 8000),
+            ("https://localhost:8443/", "localhost", 8443),
+            ("http://0.0.0.0:5173/", "127.0.0.1", 5173),
+            ("http://[::1]:9000", "::1", 9000),
+            ("http://localhost.:3000/", "localhost", 3000),
+            ("localhost:3000", "localhost", 3000),
+            ("127.0.0.1:8000/health", "127.0.0.1", 8000),
         ]
-        for (value, host, port, scheme, pathQuery) in cases {
+        for (value, host, port) in cases {
             let target = TerminalPreviewCandidate(selection: value)?.localhostTarget
             XCTAssertEqual(target?.host, host, value)
             XCTAssertEqual(target?.port, port, value)
-            XCTAssertEqual(target?.scheme, scheme, value)
-            XCTAssertEqual(target?.pathQuery, pathQuery, value)
+            let expectedURL = value.hasPrefix("http") ? value : "http://" + value
+            XCTAssertEqual(target?.url.absoluteString, expectedURL, value)
+        }
+    }
+
+    func testDNSNamesBeginningWith127AreExternalLinks() {
+        let value = "http://127.demo.example.com:3000/"
+        XCTAssertNil(TerminalPreviewCandidate(selection: value))
+        XCTAssertEqual(TerminalExternalLink.url(selection: value)?.host, "127.demo.example.com")
+        XCTAssertNotNil(TerminalPreviewCandidate(selection: "http://127.23.4.5:3000/"))
+        XCTAssertNil(TerminalExternalLink.url(selection: "http://127.23.4.5:3000/"))
+    }
+
+    func testInvalidLoopbackPortsCannotFallThroughToExternalOpen() {
+        for value in ["http://localhost:70000/", "http://127.0.0.1:0/", "http://[::1]:70000/", "localhost:70000"] {
+            XCTAssertNil(TerminalPreviewCandidate(selection: value), value)
+            XCTAssertNil(TerminalExternalLink.url(selection: value), value)
         }
     }
 
@@ -171,5 +184,59 @@ final class TerminalPreviewCandidateTests: XCTestCase {
 
         context.selectionDidChange()
         XCTAssertNil(context.candidate(for: "report"))
+    }
+
+    func testOpensNonLoopbackWebLinksExternally() {
+        for value in [
+            "https://github.com/h3nock/remux/pull/131",
+            "http://example.com/docs?page=2#setup",
+            "  HTTPS://Example.com/path  \n",
+        ] {
+            XCTAssertNotNil(TerminalExternalLink.url(selection: value), value)
+        }
+    }
+
+    func testKeepsLoopbackAndNonWebTargetsOutOfExternalLinks() {
+        for value in [
+            "http://localhost:3000",
+            "http://127.0.0.1:8000/docs",
+            "http://localhost.:3000",
+            "localhost:3000",
+            "/srv/app/readme.md",
+            "file:///srv/app/readme.md",
+            "mailto:someone@example.com",
+            "ftp://example.com/file",
+            "https://",
+            "https://example.com/a\nb",
+        ] {
+            XCTAssertNil(TerminalExternalLink.url(selection: value), value)
+        }
+    }
+
+    func testExternalLinkUsesExplicitTargetOnlyForUntouchedAutomaticSelection() {
+        var context = TerminalPreviewSelectionContext()
+        context.setAutomaticSelection(
+            visibleText: "the PR",
+            explicitTarget: "https://github.com/h3nock/remux/pull/1"
+        )
+
+        XCTAssertEqual(
+            TerminalExternalLink.url(
+                selection: "the PR",
+                explicitTarget: context.explicitTarget(for: "the PR")
+            )?.absoluteString,
+            "https://github.com/h3nock/remux/pull/1"
+        )
+        XCTAssertNil(context.candidate(for: "the PR"))
+        XCTAssertEqual(
+            TerminalExternalLink.url(
+                selection: "https://github.com@example.com/login"
+            )?.host,
+            "example.com"
+        )
+        XCTAssertNil(context.explicitTarget(for: "the PR edited"))
+
+        context.selectionDidChange()
+        XCTAssertNil(context.explicitTarget(for: "the PR"))
     }
 }

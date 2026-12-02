@@ -1,4 +1,5 @@
 @preconcurrency import Citadel
+import CryptoKit
 import NIOCore
 import NIOEmbedded
 @preconcurrency import NIOSSH
@@ -38,6 +39,66 @@ final class SSHAuthenticationMethodFactoryTests: XCTestCase {
         } catch SSHClientError.allAuthenticationOptionsFailed {
         } catch {
             XCTFail("unexpected error: \(error)")
+        }
+    }
+
+    /// A key made on this device that asks for the user itself on every use would ask in the middle of a login, so
+    /// it needs replacing. One the Secure Enclave doesn't give back, as none is in the simulator, says only that,
+    /// not that it's lost.
+    func testADeviceKeyThatCantSignHereSaysWhy() {
+        let publicKey = P256.Signing.PrivateKey().publicKey.x963Representation
+        let cases: [(SecureEnclaveSSHKey, SecureEnclaveSSHError)] = [
+            (SecureEnclaveSSHKey(representation: Data([1]), publicKey: publicKey, signsWithoutPrompt: false), .keyUnusable),
+            (SecureEnclaveSSHKey(representation: Data([1]), publicKey: publicKey), .keyUnreadable),
+        ]
+        for (key, expected) in cases {
+            let credential = ResolvedSSHAuth.Credential.privateKey(
+                SSHPrivateKeyCredential(privateKeyPEM: "", secureEnclaveKey: key)
+            )
+            XCTAssertThrowsError(try SSHAuthenticationMethodFactory.prepare(username: "test", credential: credential)) {
+                XCTAssertEqual($0 as? SecureEnclaveSSHError, expected)
+            }
+        }
+    }
+
+    /// An imported key whose passphrase is wrong can't be read, which saving doesn't check. It's replaced like
+    /// credentials the server turned down, since reconnecting would fail the same way.
+    func testAKeyThatCantBeReadOffersUpdatingTheCredentials() {
+        let credential = ResolvedSSHAuth.Credential.privateKey(SSHPrivateKeyCredential(
+            privateKeyPEM: SSHPrivateKeyInspectorTests.encryptedEd25519Key,
+            passphrase: "not the passphrase"
+        ))
+
+        XCTAssertThrowsError(try SSHAuthenticationMethodFactory.prepare(username: "test", credential: credential)) {
+            XCTAssertEqual(($0 as? SSHPrivateKeyUnreadableError)?.isEncrypted, true, "\($0)")
+            let reason = GhosttyTerminalDisconnectReasonClassifier.transportStartFailure($0)
+            XCTAssertEqual(reason.kind, .authentication)
+            XCTAssertEqual(reason.cause, .keyCantBeUsed)
+        }
+    }
+
+    /// A key that can't be used fails before any connection starts, so it reaches the user as itself. Prepared inside
+    /// the connection instead, a server saved by name would report it as a connection that failed.
+    func testAKeyThatCantBeUsedFailsAsItselfBeforeConnecting() async {
+        let server = SavedServer(displayName: "named", host: "localhost", port: 1, username: "tester")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let configuration = RemuxSSHRootConfiguration(
+            host: server.host,
+            port: server.port,
+            prepareAuthentication: { throw SecureEnclaveSSHError.keyUnusable },
+            hostKeyValidator: TrustedHostStore(rootURL: directory).validator(for: server),
+            connectTimeout: .seconds(2)
+        )
+
+        do {
+            _ = try await RemuxSSHRootBootstrap.authenticate(
+                using: configuration,
+                trace: RemuxTransportStartupTrace(flowID: "prepare-before-connect-test")
+            )
+            XCTFail("expected the key's own error")
+        } catch {
+            XCTAssertEqual(error as? SecureEnclaveSSHError, .keyUnusable, "\(error)")
         }
     }
 }

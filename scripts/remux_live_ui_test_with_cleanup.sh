@@ -476,7 +476,7 @@ dense_mixed_fixture() {
     echo 'dense mixed fixture did not create pane 4' >&2
     exit 1
   fi
-  "$tmux_bin" send-keys -t "$pane4" "printf 'REMUX_DENSE_MIXED_READY_P4\n'" C-m
+  "$tmux_bin" send-keys -t "$pane4" " printf 'REMUX_DENSE_MIXED_READY_P4\n'" C-m
   "$tmux_bin" select-window -t "$session:1"
 }
 
@@ -523,8 +523,15 @@ PREVIEW_FILE
 PREVIEW_HTML
   cat >"$script_path" <<'PREVIEW_JS'
 document.addEventListener('DOMContentLoaded', function () {
-  var reloadCount = Number(sessionStorage.getItem('remuxReloadCount') || '0') + 1;
-  sessionStorage.setItem('remuxReloadCount', String(reloadCount));
+  var reloadCount;
+  try {
+    reloadCount = Number(sessionStorage.getItem('remuxReloadCount') || '0') + 1;
+    sessionStorage.setItem('remuxReloadCount', String(reloadCount));
+  } catch (error) {
+    // A previewed HTML file runs sandboxed, with no storage.
+    var navigation = performance.getEntriesByType('navigation')[0];
+    reloadCount = navigation && navigation.type === 'reload' ? 2 : 1;
+  }
   var banner = document.createElement('p');
   banner.textContent = 'Reload count ' + reloadCount;
   banner.style.color = '#f8fafc';

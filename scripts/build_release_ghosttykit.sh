@@ -19,15 +19,14 @@ fi
 printf 'Building ReleaseFast GhosttyKit from %s\n' "$ghostty_root"
 (
   cd "$ghostty_root"
-  # Every slice inherits the macOS host's default, which turns Sentry on.
-  # On iOS, Breakpad's signal handler neither chains nor re-raises, so a
-  # real crash spins forever instead of exiting, and iOS never writes its
-  # own crash report.
+  # Unstripped, so the app's dSYM resolves Ghostty frames in crash reports to
+  # file and line. The debug info stays in the dSYM; the app keeps Ghostty's
+  # unwind tables.
   zig build \
     -Doptimize=ReleaseFast \
+    -Dstrip=false \
     -Demit-xcframework=true \
-    -Demit-macos-app=false \
-    -Dsentry=false
+    -Demit-macos-app=false
 )
 
 GHOSTTYKIT_XCFRAMEWORK="$xcframework" \

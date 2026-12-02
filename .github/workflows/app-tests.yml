@@ -116,22 +116,14 @@ jobs:
           rm -rf "${RUNNER_TEMP}/RemuxUnitTests.xcresult"
           xcodebuild test -project Remux.xcodeproj -scheme Remux -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" -jobs 4 -only-testing:RemuxTests -resultBundlePath "${RUNNER_TEMP}/RemuxUnitTests.xcresult"
 
-      - name: Run terminal interaction UI checks
+      - name: Run deep-link URL delivery UI checks
         shell: bash
         run: |
-          rm -rf "$RUNNER_TEMP/RemuxVoiceShortcut.xcresult"
           xcodebuild test -project Remux.xcodeproj -scheme RemuxUIOnly \
             -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.udid }}" -jobs 4 \
-            -only-testing:RemuxUITests/RemuxAppUITests/testVoiceComposerShortcutStartsRecordingInCurrentSession \
-            -only-testing:RemuxUITests/RemuxAppUITests/testVoiceComposerShortcutColdLaunchResumesSessionAndRecords \
-            -only-testing:RemuxUITests/RemuxAppUITests/testTerminalTapKeyboardSettingAppliesToRetainedSession \
-            -only-testing:RemuxUITests/RemuxAppUITests/testDictationEngineSettingPersistsAndAppleRemainsAvailable \
-            -only-testing:RemuxUITests/RemuxAppUITests/testLongPressEnablesWindowDraggingAndDoneRestoresSelection \
-            -only-testing:RemuxUITests/RemuxAppUITests/testWindowRenameSavesAndCancelLeavesNameUnchanged \
-            -only-testing:RemuxUITests/RemuxAppUITests/testComposerSendClosesComposerAndKeyboard \
-            -only-testing:RemuxUITests/RemuxAppUITests/testPaneDeepLinkOpensTargetCopiesLinkAndAllowsRecording \
-            -only-testing:RemuxUITests/RemuxAppUITests/testPaneDeepLinkColdLaunchAndMissingPaneError \
-            -resultBundlePath "$RUNNER_TEMP/RemuxVoiceShortcut.xcresult"
+            -only-testing:RemuxUITests/RemuxAppUITests/testPaneDeepLinkColdLaunchReportsUnknownServer \
+            -only-testing:RemuxUITests/RemuxAppUITests/testPaneDeepLinkWarmLaunchRejectsMalformedTarget \
+            -resultBundlePath "${RUNNER_TEMP}/RemuxDeepLinks.xcresult"
 
       - name: Delete simulator
         if: always() && steps.simulator.outputs.udid != ''

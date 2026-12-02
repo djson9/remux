@@ -18,14 +18,12 @@ private enum ShortcutEditorPalette {
 
 struct ShortcutsSettingsSheet: View {
     @ObservedObject var store: ShortcutStore
-    let theme: TerminalTheme
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             ShortcutsSettingsView(
                 store: store,
-                theme: theme,
                 onDismiss: { dismiss() }
             )
         }
@@ -34,7 +32,6 @@ struct ShortcutsSettingsSheet: View {
 
 struct ShortcutsSettingsView: View {
     @ObservedObject var store: ShortcutStore
-    let theme: TerminalTheme
     var onDismiss: (() -> Void)?
 
     @State private var editorRequest: ShortcutEditorRequest?
@@ -43,11 +40,9 @@ struct ShortcutsSettingsView: View {
 
     init(
         store: ShortcutStore,
-        theme: TerminalTheme,
         onDismiss: (() -> Void)? = nil
     ) {
         self.store = store
-        self.theme = theme
         self.onDismiss = onDismiss
     }
 
@@ -96,7 +91,6 @@ struct ShortcutsSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .listStyle(.insetGrouped)
         .remuxAppGroupedScrollBackground()
-        .remuxAppChrome(theme: theme)
         .toolbar {
             if let onDismiss {
                 ToolbarItem(placement: .cancellationAction) {
@@ -120,16 +114,15 @@ struct ShortcutsSettingsView: View {
         }
         .environment(\.editMode, $editMode)
         .sheet(item: $collectionEditorRequest) { request in
-            ShortcutCollectionEditorSheet(request: request, theme: theme) { collection in
+            ShortcutCollectionEditorSheet(request: request) { collection in
                 store.update { $0.upsertCollection(collection) }
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             .remuxSheetPresentationBackground()
-            .ghosttyTerminalChromePresentation()
         }
         .sheet(item: $editorRequest) { request in
-            ShortcutEditorSheet(request: request, theme: theme) { shortcut, favorite in
+            ShortcutEditorSheet(request: request) { shortcut, favorite in
                 store.update {
                     $0.upsertShortcut(shortcut)
                     if favorite {
@@ -140,7 +133,6 @@ struct ShortcutsSettingsView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             .remuxSheetPresentationBackground()
-            .ghosttyTerminalChromePresentation()
         }
     }
 
@@ -152,7 +144,6 @@ struct ShortcutsSettingsView: View {
         NavigationLink {
             ShortcutCollectionDetailView(
                 store: store,
-                theme: theme,
                 collectionID: collection.id,
                 addShortcut: {
                     editorRequest = .new(defaultCollection: collection.id, snapshot: store.snapshot)
@@ -183,7 +174,6 @@ struct ShortcutsSettingsView: View {
 
 private struct ShortcutCollectionDetailView: View {
     @ObservedObject var store: ShortcutStore
-    let theme: TerminalTheme
     let collectionID: ShortcutCollectionID
     let addShortcut: () -> Void
     let editShortcut: (Shortcut) -> Void
@@ -270,7 +260,6 @@ private struct ShortcutCollectionDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .listStyle(.insetGrouped)
         .remuxAppGroupedScrollBackground()
-        .remuxAppChrome(theme: theme)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 EditButton()
@@ -461,7 +450,6 @@ struct ShortcutCollectionEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let request: ShortcutCollectionEditorRequest
-    let theme: TerminalTheme
     let onSave: (ShortcutCollection) -> Void
 
     @State private var title: String
@@ -470,11 +458,9 @@ struct ShortcutCollectionEditorSheet: View {
 
     init(
         request: ShortcutCollectionEditorRequest,
-        theme: TerminalTheme,
         onSave: @escaping (ShortcutCollection) -> Void
     ) {
         self.request = request
-        self.theme = theme
         self.onSave = onSave
         let initialIcon = request.collection?.icon ?? .folder
         _title = State(initialValue: request.collection?.title ?? "")
@@ -508,7 +494,7 @@ struct ShortcutCollectionEditorSheet: View {
                 .padding(.top, 18)
                 .padding(.bottom, 28)
             }
-            .scrollDismissesKeyboard(.interactively)
+            .scrollDismissesKeyboard(.immediately)
             .background(RemuxAppPalette.background.ignoresSafeArea())
             .navigationTitle(request.collection == nil ? "New Collection" : "Edit Collection")
             .navigationBarTitleDisplayMode(.inline)
@@ -531,7 +517,6 @@ struct ShortcutCollectionEditorSheet: View {
                 }
             }
         }
-        .remuxAppChrome(theme: theme)
     }
 
     private var iconSuggestions: some View {
@@ -646,8 +631,6 @@ private struct ShortcutCollectionEditorIconSummaryRow: View {
 }
 
 private struct ShortcutCollectionIconSuggestionButton: View {
-    @Environment(\.ghosttyTerminalChromeStyle) private var chromeStyle
-
     let icon: ShortcutCollectionIcon
     let isSelected: Bool
     let action: () -> Void
@@ -658,7 +641,7 @@ private struct ShortcutCollectionIconSuggestionButton: View {
             action()
         } label: {
             ShortcutCollectionIconView(icon: icon)
-                .foregroundStyle(isSelected ? chromeStyle.accent : GhosttySheetPalette.secondary)
+                .foregroundStyle(isSelected ? RemuxAccent.fill : GhosttySheetPalette.secondary)
                 .frame(width: 32, height: 38)
                 .contentShape(Rectangle())
         }
@@ -723,7 +706,6 @@ struct ShortcutEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let request: ShortcutEditorRequest
-    let theme: TerminalTheme
     let onSave: (Shortcut, Bool) -> Void
 
     @State private var collection: ShortcutCollectionID
@@ -738,11 +720,9 @@ struct ShortcutEditorSheet: View {
 
     init(
         request: ShortcutEditorRequest,
-        theme: TerminalTheme,
         onSave: @escaping (Shortcut, Bool) -> Void
     ) {
         self.request = request
-        self.theme = theme
         self.onSave = onSave
 
         let shortcut = request.shortcut
@@ -813,7 +793,7 @@ struct ShortcutEditorSheet: View {
                 .padding(.top, 18)
                 .padding(.bottom, 28)
             }
-            .scrollDismissesKeyboard(.interactively)
+            .scrollDismissesKeyboard(.immediately)
             .background(RemuxAppPalette.background.ignoresSafeArea())
             .navigationTitle(request.shortcut == nil ? "New Shortcut" : "Edit Shortcut")
             .navigationBarTitleDisplayMode(.inline)
@@ -836,7 +816,6 @@ struct ShortcutEditorSheet: View {
                 }
             }
         }
-        .remuxAppChrome(theme: theme)
     }
 
     private var collectionRow: some View {
@@ -1004,8 +983,6 @@ private struct ShortcutEditorSection<Content: View>: View {
 }
 
 private struct ShortcutEditorTextFieldRow: View {
-    @Environment(\.ghosttyTerminalChromeStyle) private var chromeStyle
-
     private let title: String
     private let text: Binding<String>
     private let axis: Axis
@@ -1020,7 +997,7 @@ private struct ShortcutEditorTextFieldRow: View {
         TextField(title, text: text, axis: axis)
             .font(GhosttyShortcutTypography.rowText)
             .foregroundStyle(GhosttySheetPalette.primary)
-            .tint(chromeStyle.accent)
+            .tint(RemuxAccent.fill)
             .textFieldStyle(.plain)
             .padding(.horizontal, 18)
             .frame(minHeight: 56, alignment: .center)
@@ -1053,8 +1030,6 @@ private struct ShortcutEditorValueRow<Accessory: View>: View {
 }
 
 private struct ShortcutEditorModePicker: View {
-    @Environment(\.ghosttyTerminalChromeStyle) private var chromeStyle
-
     @Binding var selection: ShortcutEditorMode
 
     var body: some View {
@@ -1069,7 +1044,7 @@ private struct ShortcutEditorModePicker: View {
                         .frame(maxWidth: .infinity, minHeight: 32)
                         .background(
                             selection == mode
-                                ? GhosttyShortcutSurfacePalette.embeddedSelectedFill(chromeStyle)
+                                ? GhosttyShortcutSurfacePalette.embeddedSelectedFill
                                 : Color.clear,
                             in: Capsule()
                         )
@@ -1090,8 +1065,6 @@ private struct ShortcutEditorModePicker: View {
 }
 
 private struct ShortcutEditorToggleRow: View {
-    @Environment(\.ghosttyTerminalChromeStyle) private var chromeStyle
-
     let title: String
     let isOn: Binding<Bool>
 
@@ -1104,7 +1077,7 @@ private struct ShortcutEditorToggleRow: View {
         Toggle(title, isOn: isOn)
             .font(GhosttyShortcutTypography.rowText)
             .foregroundStyle(GhosttySheetPalette.primary)
-            .tint(chromeStyle.accent)
+            .tint(RemuxAccent.fill)
             .padding(.horizontal, 18)
             .frame(minHeight: 56, alignment: .center)
     }

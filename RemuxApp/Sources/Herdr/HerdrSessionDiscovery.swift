@@ -1,11 +1,5 @@
 import Foundation
 
-struct HerdrDiscoveredSession: Equatable, Sendable {
-    let name: String
-    /// Stopped sessions are listed too; opening one starts it.
-    let isRunning: Bool
-}
-
 struct HerdrVersion: Comparable, Sendable, CustomStringConvertible {
     let major: Int
     let minor: Int
@@ -44,8 +38,12 @@ struct HerdrVersion: Comparable, Sendable, CustomStringConvertible {
 enum HerdrSessionDiscoveryError: Error, Equatable, LocalizedError {
     case unsupportedVersion(HerdrVersion)
     case unreadableVersion(String)
+    /// The command ended before the ready marker, or before its output, so nothing it printed can be told
+    /// apart from the server's startup files.
+    case incompleteOutput
     case invalidSessionList
     case invalidUTF8
+    /// The run ended before it got to Herdr: the login shell or the server's startup files failed.
     case remoteExit(status: Int, stderr: String)
 
     var errorDescription: String? {
@@ -54,6 +52,8 @@ enum HerdrSessionDiscoveryError: Error, Equatable, LocalizedError {
             return "Herdr \(version) is older than \(HerdrVersion.minimumSupported). Update Herdr on this server."
         case .unreadableVersion(let output):
             return "Couldn't read the Herdr version from \"\(output)\"."
+        case .incompleteOutput:
+            return "The Herdr command on this server ended before its output."
         case .invalidSessionList:
             return "The Herdr session list couldn't be read."
         case .invalidUTF8:
@@ -61,96 +61,92 @@ enum HerdrSessionDiscoveryError: Error, Equatable, LocalizedError {
         case .remoteExit(let status, let stderr):
             let detail = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             return detail.isEmpty
-                ? "herdr exited with status \(status)."
+                ? "The command on this server exited with status \(status)."
                 : detail
         }
     }
 }
 
 enum HerdrSessionDiscovery {
-    static let herdrNotFoundMarker = "remux: herdr executable not found"
-    static let herdrNotExecutableMarker = "remux: herdr executable cannot be executed"
-
-    // Herdr's install script puts it in ~/.local/bin, which non-interactive SSH
-    // shells often leave off PATH.
-    private static let fallbackRemotePath =
-        "$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-
     static func discover(
         using claimedRoot: RemuxSSHClaimedRoot,
         herdrExecutable: String,
         trace: RemuxTransportStartupTrace
-    ) async throws -> [HerdrDiscoveredSession] {
+    ) async throws -> SessionListing {
         let result = try await RemuxSSHExecSession.run(
             using: claimedRoot,
             command: listSessionsCommand(herdrExecutable: herdrExecutable),
             stdin: nil,
             trace: trace
         )
-        return try sessions(from: result)
+        return try listing(from: result)
     }
 
-    /// One exec prints the first line of `herdr --version`, then the
-    /// `session list --json` document. The executable stays out of the login
-    /// shell, as in the tmux commands.
+    /// One exec prints, after the ready marker, where it found Herdr, the first line of `herdr --version`,
+    /// then the `session list --json` document.
     static func listSessionsCommand(herdrExecutable: String) -> String {
-        [
-            "exec /bin/sh -c '\(discoveryScript)' remux",
-            RemoteShellArgument.octalEncoded(herdrExecutable),
-        ].joined(separator: " ")
+        RemoteProgramCommand.command(program: herdrExecutable, body: [
+            "LC_ALL=C",
+            "export LC_ALL",
+            #"printf "%s\n" "$resolved""#,
+            #"version=$("$resolved" --version) || exit $?"#,
+            #"printf "%s\n" "$version" | head -n 1"#,
+            #"exec "$resolved" session list --json"#,
+        ])
     }
 
-    /// A server without Herdr has no Herdr sessions. A Herdr that fails, or is
-    /// older than the supported minimum, is an error.
-    static func sessions(from result: RemuxSSHExecResult) throws -> [HerdrDiscoveredSession] {
-        let stderr = String(decoding: result.stderr, as: UTF8.self)
+    /// A Herdr that isn't found or fails throws `RemoteProgramFailure`; one older than the supported minimum
+    /// throws `HerdrSessionDiscoveryError.unsupportedVersion`.
+    static func listing(from result: RemuxSSHExecResult) throws -> SessionListing {
         guard result.exitStatus == 0 else {
-            if result.exitStatus == 127, stderr.contains(herdrNotFoundMarker) {
-                return []
-            }
-            throw HerdrSessionDiscoveryError.remoteExit(status: result.exitStatus, stderr: stderr)
+            let stderr = String(decoding: result.stderr, as: UTF8.self)
+            throw RemoteProgramFailure(exitStatus: result.exitStatus, stderr: stderr)
+                ?? HerdrSessionDiscoveryError.remoteExit(status: result.exitStatus, stderr: stderr)
         }
-        guard let text = String(data: result.stdout, encoding: .utf8) else {
+        var readyLine = RemoteProgramCommand.ReadyLine()
+        let output = readyLine.output(from: result.stdout)
+        guard readyLine.isFound else { throw HerdrSessionDiscoveryError.incompleteOutput }
+        guard let text = String(data: Data(output), encoding: .utf8) else {
             throw HerdrSessionDiscoveryError.invalidUTF8
         }
 
-        let parts = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-        let versionLine = parts.first.map(String.init) ?? ""
+        let parts = text.split(separator: "\n", maxSplits: 2, omittingEmptySubsequences: false)
+        guard let path = parts.first, !path.isEmpty, parts.count > 1 else {
+            throw HerdrSessionDiscoveryError.incompleteOutput
+        }
+        let versionLine = String(parts[1])
         guard let version = HerdrVersion(versionOutput: versionLine) else {
             throw HerdrSessionDiscoveryError.unreadableVersion(versionLine)
         }
         guard version >= .minimumSupported else {
             throw HerdrSessionDiscoveryError.unsupportedVersion(version)
         }
-        guard parts.count == 2,
-              let list = try? JSONDecoder().decode(SessionList.self, from: Data(parts[1].utf8))
+        guard parts.count == 3,
+              let list = try? JSONDecoder().decode(SessionList.self, from: Data(parts[2].utf8))
         else {
             throw HerdrSessionDiscoveryError.invalidSessionList
         }
-        return list.sessions.map {
-            HerdrDiscoveredSession(name: $0.name, isRunning: $0.running)
-        }
+        return SessionListing(
+            executablePath: String(path),
+            sessions: list.sessions.map {
+                DiscoveredSession(name: $0.name, isRunning: $0.running, unavailableReason: $0.connectionError)
+            }
+        )
     }
 
     private struct SessionList: Decodable {
         struct Session: Decodable {
             let name: String
             let running: Bool
+            /// From v0.9.4: why Herdr can't reach the session, as `session list` reports it unavailable.
+            let connectionError: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case name, running
+                case connectionError = "connection_error"
+            }
         }
 
         let sessions: [Session]
     }
-
-    private static let discoveryScript = [
-        #"PATH="${PATH:+$PATH:}\#(fallbackRemotePath)""#,
-        "export PATH",
-        "LC_ALL=C",
-        "export LC_ALL",
-        #"herdr=$(printf %b "$1")"#,
-        #"resolved=$(command -v "$herdr" 2> /dev/null)"#,
-        #"if [ ! -x "$resolved" ]; then if [ -e "$herdr" ]; then echo "\#(herdrNotExecutableMarker): $herdr" >&2; exit 126; fi; echo "\#(herdrNotFoundMarker): $herdr" >&2; exit 127; fi"#,
-        #"version=$("$resolved" --version) || exit $?"#,
-        #"printf "%s\n" "$version" | head -n 1"#,
-        #"exec "$resolved" session list --json"#,
-    ].joined(separator: "; ")
 }

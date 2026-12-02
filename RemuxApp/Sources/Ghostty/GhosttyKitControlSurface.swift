@@ -112,12 +112,19 @@ struct GhosttySurfaceScrollState: Equatable {
     var maxRow: UInt64 {
         total > len ? total - len : 0
     }
+
+    /// Whether the view shows history, above the live rows.
+    var isScrolledBack: Bool {
+        offset < maxRow
+    }
 }
 
 enum GhosttySurfaceScrollRoute: Equatable {
     case viewport
     case altScreenCursor
     case mouseReport
+    /// The server scrolls the pane's history, as Herdr's does; the local terminal has none.
+    case remoteHistory
 
     init(cValue: ghostty_terminal_surface_scroll_route_e) {
         switch cValue {
@@ -135,27 +142,33 @@ struct GhosttySurfaceInteractionState: Equatable {
     static let empty = GhosttySurfaceInteractionState(
         scrollState: .empty,
         scrollRoute: .viewport,
-        mouseCaptured: false
+        mouseCaptured: false,
+        alternateScreen: false
     )
 
     let scrollState: GhosttySurfaceScrollState
     let scrollRoute: GhosttySurfaceScrollRoute
     let mouseCaptured: Bool
+    /// The terminal shows its alternate screen, as a full-screen program does.
+    let alternateScreen: Bool
 
     init(cValue: ghostty_terminal_surface_interaction_state_s) {
         scrollState = GhosttySurfaceScrollState(cValue: cValue.scrollbar)
         scrollRoute = GhosttySurfaceScrollRoute(cValue: cValue.route)
         mouseCaptured = cValue.mouse_captured
+        alternateScreen = cValue.alternate_screen
     }
 
     private init(
         scrollState: GhosttySurfaceScrollState,
         scrollRoute: GhosttySurfaceScrollRoute,
-        mouseCaptured: Bool
+        mouseCaptured: Bool,
+        alternateScreen: Bool
     ) {
         self.scrollState = scrollState
         self.scrollRoute = scrollRoute
         self.mouseCaptured = mouseCaptured
+        self.alternateScreen = alternateScreen
     }
 }
 
@@ -177,7 +190,10 @@ struct GhosttyLocalSelectionSnapshot: Equatable {
         cValue: ghostty_terminal_surface_selection_snapshot_s(),
         scaleFactor: 1
     )
+    /// A selection the screen shows no part of, as one scrolled off screen.
+    static let offScreen = GhosttyLocalSelectionSnapshot(start: nil, end: nil, isActive: true)
 
+    /// Each endpoint's cell, nil while it isn't on screen.
     let start: CGRect?
     let end: CGRect?
     let isActive: Bool
@@ -186,6 +202,28 @@ struct GhosttyLocalSelectionSnapshot: Equatable {
         start = ghosttyTerminalCellFrame(cValue.start, scaleFactor: scaleFactor)
         end = ghosttyTerminalCellFrame(cValue.end, scaleFactor: scaleFactor)
         isActive = cValue.active
+    }
+
+    private init(start: CGRect?, end: CGRect?, isActive: Bool) {
+        self.start = start
+        self.end = end
+        self.isActive = isActive
+    }
+
+    /// The same selection with the endpoints that aren't on screen hidden.
+    func showing(start showsStart: Bool, end showsEnd: Bool) -> Self {
+        Self(start: showsStart ? start : nil, end: showsEnd ? end : nil, isActive: isActive)
+    }
+}
+
+/// A cell of a pane's text: its row, counted from the top of the viewport or of the pane's history, and
+/// its column.
+struct GhosttyTerminalCell: Hashable, Comparable, Sendable {
+    let row: UInt64
+    let column: UInt16
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        (lhs.row, lhs.column) < (rhs.row, rhs.column)
     }
 }
 
@@ -257,15 +295,6 @@ final class GhosttyKitControlSurface {
     }
 
     @discardableResult
-    func sendPaste(_ text: String) -> Bool {
-        guard !invalidated else { return false }
-        guard !text.isEmpty else { return true }
-        return withUTF8(text) { pointer, count in
-            Self.accepted(ghostty_terminal_surface_paste(handle, pointer, count))
-        }
-    }
-
-    @discardableResult
     func sendKeyEvent(_ event: GhosttySurfaceKeyEvent) -> Bool {
         guard !invalidated else { return false }
         return event.withCValue {
@@ -307,6 +336,9 @@ final class GhosttyKitControlSurface {
     @discardableResult
     func sendMouseScroll(_ event: GhosttySurfaceMouseScrollEvent) -> Bool {
         guard !invalidated else { return false }
+        if event.mods.momentum == .began {
+            ghostty_terminal_surface_mouse_scroll_begin(handle)
+        }
         return Self.accepted(ghostty_terminal_surface_mouse_scroll(
             handle,
             event.deltaX,
@@ -353,6 +385,20 @@ final class GhosttyKitControlSurface {
         let result = ghostty_terminal_surface_cursor_geometry(handle, &geometry)
         guard report(result) else { return nil }
         return ghosttyTerminalCellFrame(geometry, scaleFactor: scaleFactor)
+    }
+
+    /// Draws an input method's unfinished text over the cursor; nil clears it. It is display
+    /// only: nothing reaches the terminal.
+    @discardableResult
+    func setPreedit(_ text: String?) -> Bool {
+        guard !invalidated else { return false }
+        let value = text ?? ""
+        let result = value.withCString {
+            ghostty_terminal_surface_preedit(handle, $0, UInt(value.utf8.count))
+        }
+        guard result == GHOSTTY_TERMINAL_SURFACE_RESULT_FAILED else { return report(result) }
+        // The text was published before its wake failed; only the wake is retried.
+        return report(ghostty_terminal_surface_terminal_changed(handle))
     }
 
     func selectWord(at point: CGPoint) -> GhosttyLocalSelectionOutcome {
@@ -428,6 +474,61 @@ final class GhosttyKitControlSurface {
                 snapshot
             )
         }
+    }
+
+    /// Moves one endpoint to a cell of the viewport.
+    func setSelectionEndpoint(
+        _ endpoint: ghostty_terminal_surface_selection_endpoint_e,
+        toViewportCell cell: GhosttyTerminalCell
+    ) -> GhosttyLocalSelectionOutcome {
+        guard let point = point(ofViewportCell: cell) else { return .unavailable }
+        return setSelectionEndpoint(endpoint, at: point)
+    }
+
+    /// Selects the word at a cell of the viewport.
+    func selectWord(atViewportCell cell: GhosttyTerminalCell) -> GhosttyLocalSelectionOutcome {
+        guard let point = point(ofViewportCell: cell) else { return .unavailable }
+        return selectWord(at: point)
+    }
+
+    /// The viewport cell at `frame`, the geometry a selection snapshot gives an endpoint.
+    func viewportCell(of frame: CGRect) -> GhosttyTerminalCell? {
+        guard let size = cellSize else { return nil }
+        return viewportCell(at: CGPoint(x: frame.minX + size.width / 2, y: frame.minY + size.height / 2))
+    }
+
+    /// The viewport cell at `point`. The surface has no padding, so its cells start at its origin.
+    func viewportCell(at point: CGPoint) -> GhosttyTerminalCell? {
+        guard let size = cellSize else { return nil }
+        let column = (point.x / size.width).rounded(.down)
+        let row = (point.y / size.height).rounded(.down)
+        guard column >= 0, row >= 0, column <= CGFloat(UInt16.max) else { return nil }
+        return GhosttyTerminalCell(row: UInt64(row), column: UInt16(column))
+    }
+
+    /// The middle of a cell of the viewport.
+    private func point(ofViewportCell cell: GhosttyTerminalCell) -> CGPoint? {
+        guard let size = cellSize else { return nil }
+        return CGPoint(
+            x: (CGFloat(cell.column) + 0.5) * size.width,
+            y: (CGFloat(cell.row) + 0.5) * size.height
+        )
+    }
+
+    /// The viewport's rows and columns.
+    var viewportSize: (rows: UInt64, columns: UInt16) {
+        let size = currentSize()
+        return (UInt64(size.rows), size.columns)
+    }
+
+    /// One cell, in points.
+    private var cellSize: CGSize? {
+        let size = currentSize()
+        guard size.cell_width_px > 0, size.cell_height_px > 0 else { return nil }
+        return CGSize(
+            width: CGFloat(Double(size.cell_width_px) / scaleFactor),
+            height: CGFloat(Double(size.cell_height_px) / scaleFactor)
+        )
     }
 
     func clearSelection() -> GhosttyLocalSelectionOutcome {

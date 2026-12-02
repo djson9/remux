@@ -1,9 +1,29 @@
 import Darwin
 import Foundation
+import ObjectiveC
 import UIKit
 import XCTest
 
 final class RemuxAppUITests: XCTestCase {
+    func testPaneDeepLinkColdLaunchReportsUnknownServer() {
+        app.launchEnvironment["REMUX_UI_TESTING"] = "1"
+        app.open(URL(string: "remuxdev://open?server=missing.example&target=work:2.1")!)
+        let alert = app.alerts["Couldn’t Open Pane"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 15))
+        XCTAssertTrue(alert.staticTexts["This link’s server is not saved in Remux Dev."].exists)
+        alert.buttons["OK"].tap()
+    }
+
+    func testPaneDeepLinkWarmLaunchRejectsMalformedTarget() {
+        app.launchEnvironment["REMUX_UI_TESTING"] = "1"
+        app.launch()
+        XCUIDevice.shared.system.open(URL(string: "remuxdev://open?server=missing.example&target=invalid")!)
+        let alert = app.alerts["Couldn’t Open Pane"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 10))
+        XCTAssertTrue(alert.staticTexts["This link needs a saved server and a session:window.pane target."].exists)
+        alert.buttons["OK"].tap()
+    }
+
     /// The connection fields of the harness's live SSH configuration. The app
     /// reads the credential from the same file itself.
     private struct LiveSSHConfiguration: Decodable {
@@ -13,6 +33,33 @@ final class RemuxAppUITests: XCTestCase {
         let username: String
         var sessionName: String?
         var tmuxExecutablePath: String?
+        /// The Herdr the app's discovery runs on the server. Without one, discovery finds no Herdr: the server's
+        /// own Herdr and its sessions belong to whoever runs it.
+        var herdrExecutablePath: String?
+    }
+
+    /// The live Herdr UI test's configuration, a JSON file named by REMUX_LIVE_HERDR_UI_CONFIG (pass it
+    /// to `xcodebuild test` as TEST_RUNNER_REMUX_LIVE_HERDR_UI_CONFIG). The app reads the credential
+    /// from the same file. The Herdr session must already exist.
+    private struct LiveHerdrConfiguration: Decodable {
+        var displayName: String?
+        let host: String
+        var port: String?
+        let username: String
+        let sessionName: String
+        let herdrExecutablePath: String
+        /// The tmux the app's discovery runs on the server, such as a wrapper for a tmux of its own.
+        var tmuxExecutablePath: String?
+        /// The host key Remux shows when it first meets the server, as "<type> <SHA256 fingerprint>".
+        let expectedHostKey: String
+        /// Where each step's screenshot is written as well, when set.
+        var captureDirectory: String?
+        /// The panes of the session's tab, as the server counts them: the session test needs more than one,
+        /// and checks that the pane picker shows a tile for each.
+        var paneCount: Int?
+        /// Where the notification test asks the harness for each change on the server, by writing
+        /// `<step>.request`; that test is skipped without it.
+        var stepDirectory: String?
     }
 
     private struct LiveSSHCleanupHarnessError: Error, CustomStringConvertible {
@@ -21,6 +68,7 @@ final class RemuxAppUITests: XCTestCase {
 
     private var app: XCUIApplication!
     private var acceptedExpectedLiveHostKey = false
+    private var startedLiveSession = false
     private var launchedLiveSSHApp = false
 
     override func setUpWithError() throws {
@@ -98,6 +146,286 @@ final class RemuxAppUITests: XCTestCase {
         _ = waitForTerminalHomeButton()
     }
 
+    /// Swiping the server form puts the keyboard away and leaves the form open, as iOS's own forms do.
+    func testServerFormSwipeLowersTheKeyboard() {
+        launchSimulatorApp()
+        let name = app.textFields["connection.name"]
+        openConnectionSetup()
+        name.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The keyboard didn't come up.")
+        drag(app.staticTexts["Server"].firstMatch, by: -80)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 2), "Swiping the form left the keyboard up.")
+        XCTAssertTrue(name.exists, "Swiping the form closed it.")
+    }
+
+    /// A pull on the server form's bar that's let go before it closes the form leaves the keyboard and the cursor
+    /// where they were, so typing carries on.
+    func testServerFormPullLetGoKeepsTheKeyboard() {
+        launchSimulatorApp()
+        let name = app.textFields["connection.name"]
+        openConnectionSetup()
+        name.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The keyboard didn't come up.")
+        drag(app.navigationBars["New Server"], by: 90)
+        XCTAssertTrue(name.exists, "A short pull closed the form.")
+        XCTAssertTrue(app.keyboards.firstMatch.exists, "Letting go of the pull lowered the keyboard.")
+        name.typeText("Mac mini")
+        XCTAssertEqual(name.value as? String, "Mac mini", "Typing after the pull didn't reach Name.")
+    }
+
+    /// The server form closes when pulled down, as an iOS sheet does, and the setup ends with it, so Add Server
+    /// opens it again. Once something has been typed, the pull asks first, and keeping on editing keeps the typing.
+    func testServerFormClosesOnPullAndAsksBeforeDiscardingTyping() {
+        launchSimulatorApp()
+        let name = app.textFields["connection.name"]
+
+        openConnectionSetup()
+        pullFormDown()
+        XCTAssertTrue(name.waitForNonExistence(timeout: 5), "Pulling down the empty form didn't close it.")
+
+        openConnectionSetup()
+        name.tap()
+        name.typeText("Draft server")
+        pullFormDown()
+        // iOS shows the question as a menu at the X; tapping elsewhere keeps editing.
+        let discard = app.buttons["connection.discard"].firstMatch
+        XCTAssertTrue(discard.waitForExistence(timeout: 5), "Pulling down the typed-in form didn't ask first.")
+        XCTAssertTrue(app.staticTexts["Discard Changes?"].exists, "The dialog's title is missing.")
+        XCTAssertTrue(app.staticTexts["The new server won't be saved."].exists, "The dialog's message is missing.")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).tap()
+        XCTAssertTrue(discard.waitForNonExistence(timeout: 5), "Tapping elsewhere didn't keep editing.")
+        XCTAssertEqual(name.value as? String, "Draft server", "Keeping on editing lost the typing.")
+
+        pullFormDown()
+        XCTAssertTrue(discard.waitForExistence(timeout: 5), "The second pull didn't ask either.")
+        discard.tap()
+        XCTAssertTrue(name.waitForNonExistence(timeout: 5), "Discard didn't close the form.")
+        XCTAssertTrue(app.buttons["library.empty.add-server"].waitForExistence(timeout: 5))
+    }
+
+    /// An untouched Edit Server form holds the saved password; a pull closes it without asking, and without iOS
+    /// offering to save that password.
+    func testUntouchedEditServerFormClosesOnPullWithoutPasswordSaveOffer() {
+        app.launchEnvironment.merge(
+            [
+                "REMUX_UI_TESTING": "1",
+                "REMUX_DEBUG_SEED_CONNECTION": "1",
+                "REMUX_DEBUG_SERVER_HOST": "example.com",
+                "REMUX_DEBUG_SERVER_USERNAME": "tester",
+                "REMUX_DEBUG_SERVER_PASSWORD": "password",
+            ],
+            uniquingKeysWith: { _, new in new }
+        )
+        app.launch()
+        openFirstServerDetail()
+        let edit = app.buttons["library.server.edit"]
+        let name = app.textFields["connection.name"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 5))
+        edit.tap()
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+
+        pullFormDown()
+        XCTAssertTrue(name.waitForNonExistence(timeout: 5), "Pulling down the untouched form didn't close it.")
+        XCTAssertFalse(app.buttons["connection.discard"].firstMatch.exists, "The untouched form asked to discard.")
+        assertNoPasswordSaveOffer(after: "pulling Edit Server down")
+        XCTAssertTrue(edit.waitForExistence(timeout: 5))
+        edit.tap()
+        XCTAssertTrue(name.waitForExistence(timeout: 5), "Edit Server didn't open again after the pull.")
+    }
+
+    /// Tapping the X again right after keeping on editing asks again, once iOS has closed the first question, rather
+    /// than being lost while that question is still closing. A person taps sooner than XCUITest's own waits allow, so
+    /// the two taps run without them.
+    func testXRightAfterKeepingEditingAsksAgain() throws {
+        // From iOS 26 the question grows from the X, which stays tappable while it closes. Before, it's an action
+        // sheet whose dimmed backdrop covers the X until it has closed, so a tap that soon never reaches the app.
+        guard ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)
+        ) else {
+            throw XCTSkip("Before iOS 26 the closing action sheet covers the X, so the quick tap never reaches the app.")
+        }
+        launchSimulatorApp()
+        let name = app.textFields["connection.name"]
+        openConnectionSetup()
+        name.tap()
+        name.typeText("Draft server")
+        let x = app.buttons["connection.cancel"]
+        x.tap()
+        let discard = app.buttons["connection.discard"].firstMatch
+        XCTAssertTrue(discard.waitForExistence(timeout: 5), "The X didn't ask.")
+
+        let outside = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+        let xAgain = x.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        try withoutWaitingForTheAppToSettle {
+            outside.tap()
+            xAgain.tap()
+        }
+        XCTAssertTrue(discard.waitForExistence(timeout: 5), "The X tapped right after keeping on editing was lost.")
+        XCTAssertEqual(name.value as? String, "Draft server", "Keeping on editing lost the typing.")
+    }
+
+    /// A session form holds only a name, so a pull or the X closes it without asking, even once typed in; the
+    /// server forms ask first.
+    func testSessionFormClosesWithoutAskingEvenTypedIn() {
+        app.launchEnvironment.merge(
+            [
+                "REMUX_UI_TESTING": "1",
+                "REMUX_DEBUG_SEED_CONNECTION": "1",
+                "REMUX_DEBUG_SERVER_HOST": "example.com",
+                "REMUX_DEBUG_SERVER_USERNAME": "tester",
+                "REMUX_DEBUG_SERVER_PASSWORD": "password",
+            ],
+            uniquingKeysWith: { _, new in new }
+        )
+        app.launch()
+        openFirstServerDetail()
+        let newSession = app.buttons["library.server.new-session.toolbar"]
+        let name = app.textFields["connection.session"]
+        let discard = app.buttons["connection.discard"].firstMatch
+
+        XCTAssertTrue(newSession.waitForExistence(timeout: 5))
+        newSession.tap()
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        name.tap()
+        name.typeText("draft")
+        pullSheetDown(titled: "New Session")
+        XCTAssertTrue(name.waitForNonExistence(timeout: 5), "Pulling down the typed-in session form didn't close it.")
+        XCTAssertFalse(discard.exists, "The session form asked before discarding.")
+
+        XCTAssertTrue(newSession.waitForExistence(timeout: 5))
+        newSession.tap()
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        name.tap()
+        name.typeText("draft")
+        app.buttons["connection.cancel"].tap()
+        XCTAssertTrue(name.waitForNonExistence(timeout: 5), "The X didn't close the typed-in session form.")
+        XCTAssertFalse(discard.exists, "The session form asked before discarding.")
+    }
+
+    /// New Session in the terminal's Sessions sheet closes with the sheet when pulled down, as the Sessions page
+    /// does, typed in or not, and the setup ends with it: the form doesn't come back in a sheet of its own, and New
+    /// Session opens again without the typing.
+    func testNewSessionInSessionsSheetClosesWhenPulledDown() {
+        launchSeededSimulatorTerminal()
+        let sessionSheet = app.otherElements["terminal.sessions.sheet"]
+        let newSession = app.buttons["terminal.sessions.new"]
+        let name = app.textFields["connection.session"]
+        func openNewSession() {
+            openSessionSwitcherFromTerminal()
+            XCTAssertTrue(newSession.waitForExistence(timeout: 5))
+            newSession.tap()
+            XCTAssertTrue(name.waitForExistence(timeout: 5), "New Session didn't open.")
+        }
+
+        openNewSession()
+        pullSheetDown(titled: "New Session")
+        XCTAssertTrue(sessionSheet.waitForNonExistence(timeout: 5), "Pulling down New Session didn't close the sheet.")
+        XCTAssertFalse(name.waitForExistence(timeout: 1), "The New Session form came back in a sheet of its own.")
+
+        openNewSession()
+        name.tap()
+        name.typeText("draft")
+        pullSheetDown(titled: "New Session")
+        XCTAssertTrue(
+            sessionSheet.waitForNonExistence(timeout: 5),
+            "Pulling down the typed-in New Session didn't close the sheet."
+        )
+        XCTAssertFalse(name.waitForExistence(timeout: 1), "The New Session form came back in a sheet of its own.")
+
+        openNewSession()
+        XCTAssertNotEqual(name.value as? String, "draft", "The pulled-away typing came back.")
+    }
+
+    /// Edit Session closes the same way: a pull or the X, without asking, with its name changed.
+    func testEditSessionFormClosesWithoutAskingWhenChanged() {
+        app.launchEnvironment.merge(
+            [
+                "REMUX_UI_TESTING": "1",
+                "REMUX_DEBUG_SEED_CONNECTION": "1",
+                "REMUX_DEBUG_SERVER_HOST": "example.com",
+                "REMUX_DEBUG_SERVER_USERNAME": "tester",
+                "REMUX_DEBUG_SERVER_PASSWORD": "password",
+            ],
+            uniquingKeysWith: { _, new in new }
+        )
+        app.launch()
+        let session = app.descendants(matching: .any)
+            .matching(identifier: "library.session.resume")
+            .firstMatch
+        let name = app.textFields["connection.session"]
+        let discard = app.buttons["connection.discard"].firstMatch
+
+        for closesWithX in [false, true] {
+            XCTAssertTrue(session.waitForExistence(timeout: 5))
+            session.swipeLeft()
+            let edit = app.buttons["Edit"]
+            XCTAssertTrue(edit.waitForExistence(timeout: 2), "The session row offered no Edit.")
+            edit.tap()
+            XCTAssertTrue(name.waitForExistence(timeout: 5))
+            name.tap()
+            name.typeText("-renamed")
+            if closesWithX {
+                app.buttons["connection.cancel"].tap()
+            } else {
+                pullSheetDown(titled: "Edit Session")
+            }
+            XCTAssertTrue(name.waitForNonExistence(timeout: 5), "Edit Session didn't close.")
+            XCTAssertFalse(discard.exists, "Edit Session asked before discarding.")
+        }
+    }
+
+    /// A slow drag from the middle of `element` that's held before letting go, as a finger moves a form rather than
+    /// flicks it.
+    private func drag(_ element: XCUIElement, by dy: CGFloat) {
+        let start = element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        start.press(
+            forDuration: 0.05,
+            thenDragTo: start.withOffset(CGVector(dx: 0, dy: dy)),
+            withVelocity: XCUIGestureVelocity(300),
+            thenHoldForDuration: 0.3
+        )
+    }
+
+    /// Pulls a sheet down from its navigation bar, wherever its height puts the bar.
+    private func pullSheetDown(titled title: String) {
+        let bar = app.navigationBars[title]
+        XCTAssertTrue(bar.waitForExistence(timeout: 2), "No \(title) sheet to pull down.")
+        bar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(
+            forDuration: 0.05,
+            thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98)),
+            withVelocity: XCUIGestureVelocity(900),
+            thenHoldForDuration: 0
+        )
+    }
+
+    /// Runs `taps` with XCUITest's wait for the app to settle before each event switched off, so they land as soon
+    /// after each other as a person's would, then switches it back on. The wait is an XCTest internal; without it the
+    /// test can't tap quickly enough, so it skips.
+    private func withoutWaitingForTheAppToSettle(_ taps: () -> Void) throws {
+        guard let process = NSClassFromString("XCUIApplicationProcess"),
+              let wait = class_getInstanceMethod(
+                  process,
+                  NSSelectorFromString("waitForQuiescenceIncludingAnimationsIdle:isPreEvent:")
+              )
+        else {
+            throw XCTSkip("This Xcode's XCUITest has no settle wait to switch off.")
+        }
+        let returnAtOnce: @convention(block) (AnyObject, Bool, Bool) -> Void = { _, _, _ in }
+        let original = method_setImplementation(wait, imp_implementationWithBlock(returnAtOnce))
+        defer { method_setImplementation(wait, original) }
+        taps()
+    }
+
+    /// Pulls the open sheet down from its top, quickly, as a thumb flicks it away.
+    private func pullFormDown() {
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).press(
+            forDuration: 0.05,
+            thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.9)),
+            withVelocity: XCUIGestureVelocity(900),
+            thenHoldForDuration: 0
+        )
+    }
+
     /// iOS offers to save a typed password when the form holding it closes.
     /// Remux keeps server passwords in its own Keychain, so the server form
     /// closes without that offer.
@@ -106,6 +434,9 @@ final class RemuxAppUITests: XCTestCase {
         openConnectionSetup()
         fillConnectionForm()
         app.buttons["connection.cancel"].tap()
+        let discard = app.buttons["connection.discard"].firstMatch
+        XCTAssertTrue(discard.waitForExistence(timeout: 5), "Closing a filled form didn't ask before discarding it.")
+        discard.tap()
         XCTAssertTrue(app.buttons["library.empty.add-server"].waitForExistence(timeout: 5))
         assertNoPasswordSaveOffer(after: "Cancel")
 
@@ -116,6 +447,92 @@ final class RemuxAppUITests: XCTestCase {
             app.descendants(matching: .any)["library.server.detail"].waitForExistence(timeout: 5)
         )
         assertNoPasswordSaveOffer(after: "Save")
+    }
+
+    /// Return on the last field shown saves the server. The tmux path is
+    /// hidden in the collapsed Advanced group, so Return skips it.
+    func testReturnOnPasswordSavesServer() {
+        launchSimulatorApp()
+        openConnectionSetup()
+        fillConnectionForm()
+        let enabled = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "isEnabled == true"),
+            object: app.buttons["connection.save"]
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 5), .completed)
+
+        app.secureTextFields["connection.password"].typeText("\n")
+
+        XCTAssertTrue(
+            app.descendants(matching: .any)["library.server.detail"].waitForExistence(timeout: 5),
+            "Return on the password should save the server."
+        )
+    }
+
+    /// Save stays disabled while the tmux path is invalid, so the path's
+    /// problem shows as it is typed and Advanced can't be collapsed over it.
+    func testInvalidTmuxPathKeepsAdvancedOpen() {
+        launchSimulatorApp()
+        openConnectionSetup()
+        fillConnectionForm()
+
+        let advanced = app.buttons["Advanced"]
+        for _ in 0..<4 where !advanced.isHittable {
+            app.swipeUp()
+        }
+        advanced.tap()
+        let executable = app.textFields["connection.tmux-executable"]
+        XCTAssertTrue(executable.waitForExistence(timeout: 2))
+        tapFormField(executable)
+        typeTextAndConfirm("~/bin/tmux", into: executable)
+        let problem = app.staticTexts["Enter an absolute path beginning with /."]
+        XCTAssertTrue(problem.waitForExistence(timeout: 2), "The path's problem should show as it is typed.")
+        XCTAssertFalse(app.buttons["connection.save"].isEnabled)
+
+        advanced.tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(executable.exists, "Advanced should stay open while the path is invalid.")
+        XCTAssertTrue(problem.exists)
+
+        // Correcting the path keeps Advanced open, also while the field is briefly empty. The field's
+        // clear button empties it back to Automatic.
+        tapFormField(executable)
+        let clear = app.buttons["connection.tmux-executable.clear"]
+        XCTAssertTrue(clear.waitForExistence(timeout: 2), "A filled, focused path should offer its clear button.")
+        clear.tap()
+        let emptied = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value == '' OR value == 'Automatic'"),
+            object: executable
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [emptied], timeout: 2), .completed, "Clear should empty the path.")
+        XCTAssertFalse(clear.exists, "An empty path has nothing to clear.")
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(executable.exists, "Advanced closed while the path was being corrected.")
+        typeTextAndConfirm("/usr/local/bin/tmux", into: executable)
+        XCTAssertFalse(problem.exists)
+        XCTAssertTrue(app.buttons["connection.save"].isEnabled)
+    }
+
+    /// Terminals stay alive behind Home. Home follows the system appearance,
+    /// not the theme of the terminal it covers.
+    func testHomeFollowsSystemAppearanceAfterDarkTerminal() {
+        XCUIDevice.shared.appearance = .light
+        launchSeededSimulatorTerminal()
+        XCTAssertLessThan(
+            averageLuminance(app.screenshot()) ?? 1,
+            0.5,
+            "The terminal should show its default dark theme."
+        )
+
+        openHomeFromTerminal()
+
+        let deadline = Date().addingTimeInterval(3)
+        var luminance = averageLuminance(app.screenshot()) ?? 0
+        while luminance <= 0.5, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            luminance = averageLuminance(app.screenshot()) ?? 0
+        }
+        XCTAssertGreaterThan(luminance, 0.5, "Home should be light, like the system.")
     }
 
     func testToolbarKeysUpdateRetainedSimulatorTerminalAndFirstSlotOpensShortcuts() {
@@ -129,12 +546,10 @@ final class RemuxAppUITests: XCTestCase {
             settingsForm.swipeUp()
         }
         toolbarKeys.tap()
-        app.buttons["settings.toolbar-keys.slot.0"].tap()
-        selectToolbarKey("Page Down")
-        app.buttons["settings.toolbar-keys.slot.1"].tap()
-        selectToolbarKey("Control")
-        app.buttons["settings.toolbar-keys.slot.2"].tap()
-        selectToolbarKey("Home")
+        chooseToolbarKey(slot: 0, "pageDown")
+        chooseToolbarKey(slot: 1, "control")
+        chooseToolbarKey(slot: 2, "home")
+        closeToolbarKeyPanel()
         app.navigationBars["Toolbar Keys"].buttons.firstMatch.tap()
         app.navigationBars["Settings"].buttons.firstMatch.tap()
 
@@ -161,275 +576,6 @@ final class RemuxAppUITests: XCTestCase {
             .coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12))
             .tap()
         XCTAssertFalse(app.buttons["terminal.shortcuts.settings"].waitForExistence(timeout: 1))
-    }
-
-    func testDictationEngineSettingPersistsAndAppleRemainsAvailable() {
-        launchSeededSimulatorTerminal()
-        openHomeFromTerminal()
-        app.buttons["library.settings"].tap()
-        let dictation = app.buttons["settings.dictation"]
-        for _ in 0..<4 where !dictation.isHittable { settingsForm.swipeUp() }
-        XCTAssertTrue(dictation.waitForExistence(timeout: 3))
-        dictation.tap()
-        app.segmentedControls["dictation.engine"].buttons["Parakeet"].tap()
-        let model = app.descendants(matching: .any)["dictation.model"]
-        XCTAssertTrue(model.waitForExistence(timeout: 3))
-        XCTAssertEqual(model.value as? String, "Parakeet TDT v2 · INT8")
-        XCTAssertTrue(app.buttons["dictation.prepare-parakeet"].exists)
-        attachScreenshot(named: "parakeet-dictation-settings")
-        app.navigationBars["Dictation"].buttons.firstMatch.tap()
-        dictation.tap()
-        XCTAssertTrue(model.waitForExistence(timeout: 3))
-        XCTAssertEqual(model.value as? String, "Parakeet TDT v2 · INT8")
-        app.segmentedControls["dictation.engine"].buttons["Apple"].tap()
-        XCTAssertFalse(app.buttons["dictation.prepare-parakeet"].exists)
-        XCTAssertTrue(app.staticTexts["Apple’s on-device speech recognition uses your current language."].exists)
-    }
-
-    func testTerminalTapKeyboardSettingAppliesToRetainedSession() {
-        launchSeededSimulatorTerminal()
-        let terminal = app.otherElements["terminal.screen"]
-        terminal.tap()
-        XCTAssertNotNil(waitForKeyboardPresence(true, label: "default terminal tap"))
-        app.buttons["terminal.keyboard"].tap()
-        XCTAssertNotNil(waitForKeyboardPresence(false, label: "hide keyboard before setting"))
-
-        openHomeFromTerminal()
-        app.buttons["library.settings"].tap()
-        let toggle = app.switches["settings.show-keyboard-on-terminal-tap"]
-        if !toggle.waitForExistence(timeout: 1) || !toggle.isHittable {
-            settingsForm.swipeUp()
-        }
-        XCTAssertTrue(toggle.waitForExistence(timeout: 3))
-        XCTAssertEqual(toggle.value as? String, "1")
-        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
-        let toggleOff = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "0"), object: toggle)
-        XCTAssertEqual(XCTWaiter.wait(for: [toggleOff], timeout: 3), .completed)
-        attachScreenshot(named: "settings-terminal-tap-keyboard-disabled")
-        app.navigationBars["Settings"].buttons.firstMatch.tap()
-        app.buttons["library.active-session.show"].firstMatch.tap()
-
-        XCTAssertTrue(terminal.waitForExistence(timeout: 5))
-        terminal.tap()
-        XCTAssertNotNil(waitForKeyboardPresence(false, label: "terminal tap disabled", stableFor: 1))
-        // The explicit keyboard control must still work with tap-to-type off.
-        app.buttons["terminal.keyboard"].tap()
-        XCTAssertNotNil(waitForKeyboardPresence(true, label: "explicit keyboard button"))
-        app.buttons["terminal.keyboard"].tap()
-        XCTAssertNotNil(waitForKeyboardPresence(false, label: "explicit keyboard hide"))
-
-        app.buttons["terminal.windows"].tap()
-        let windowKeyboard = app.buttons["terminal.window.tap-keyboard.1"]
-        XCTAssertTrue(windowKeyboard.waitForExistence(timeout: 5))
-        windowKeyboard.tap()
-        app.buttons["Show on Tap"].tap()
-        XCTAssertEqual(windowKeyboard.value as? String, "Show on Tap")
-        attachScreenshot(named: "window-tap-keyboard-override")
-        app.buttons["terminal.windows.close"].tap()
-        terminal.tap()
-        XCTAssertNotNil(waitForKeyboardPresence(true, label: "window overrides global keyboard default"))
-    }
-
-    func testWindowRenameSavesAndCancelLeavesNameUnchanged() {
-        app.launchEnvironment["REMUX_UI_TEST_REORDER_WINDOWS"] = "1"
-        launchSeededSimulatorTerminal()
-        app.buttons["terminal.windows"].tap()
-        let first = app.buttons["terminal.window.tile.1"]
-        XCTAssertTrue(first.waitForExistence(timeout: 5))
-        first.press(forDuration: 0.7)
-        let rename = app.buttons["terminal.window.rename.1"]
-        XCTAssertTrue(rename.waitForExistence(timeout: 3))
-        rename.tap()
-        let dialog = app.alerts["Rename Window"]
-        XCTAssertTrue(dialog.waitForExistence(timeout: 3))
-        let name = dialog.textFields.firstMatch
-        XCTAssertTrue(name.waitForExistence(timeout: 3))
-        XCTAssertEqual(name.value as? String, "window-0")
-        name.tap()
-        name.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 8))
-        let save = dialog.buttons["Save"].firstMatch
-        XCTAssertFalse(save.isEnabled)
-        name.typeText("Project Alpha")
-        save.tap()
-        let renamed = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label CONTAINS %@", "Project Alpha"), object: first)
-        XCTAssertEqual(XCTWaiter.wait(for: [renamed], timeout: 5), .completed)
-        XCTAssertTrue(app.buttons["terminal.window.tile.2"].label.contains("window-1"))
-        rename.tap()
-        XCTAssertTrue(name.waitForExistence(timeout: 3))
-        XCTAssertEqual(name.value as? String, "Project Alpha")
-        name.typeText(" Cancelled")
-        dialog.buttons["Cancel"].firstMatch.tap()
-        XCTAssertTrue(first.label.contains("Project Alpha"))
-        XCTAssertFalse(first.label.contains("Cancelled"))
-        attachScreenshot(named: "window-renamed")
-        app.buttons["terminal.windows.reorder.done"].tap()
-        app.buttons["terminal.windows.close"].tap()
-        app.buttons["terminal.windows"].tap()
-        XCTAssertTrue(first.waitForExistence(timeout: 3))
-        XCTAssertTrue(first.label.contains("Project Alpha"))
-        first.tap()
-        waitForLiveTerminalInputReady(timeout: 5)
-    }
-
-    func testLongPressEnablesWindowDraggingAndDoneRestoresSelection() {
-        app.launchEnvironment["REMUX_UI_TEST_REORDER_WINDOWS"] = "1"
-        launchSeededSimulatorTerminal()
-        app.buttons["terminal.windows"].tap()
-        let first = app.buttons["terminal.window.tile.1"]
-        let last = app.buttons["terminal.window.tile.3"]
-        XCTAssertTrue(first.waitForExistence(timeout: 5))
-        XCTAssertTrue(last.exists)
-        XCTAssertTrue(first.label.contains("window-0"))
-        first.press(forDuration: 0.7)
-        let done = app.buttons["terminal.windows.reorder.done"]
-        XCTAssertTrue(done.waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["terminal.window.remove.1"].exists)
-        XCTAssertTrue(app.buttons["terminal.window.remove.3"].exists)
-        first.tap()
-        XCTAssertTrue(done.exists)
-        first.press(forDuration: 0.6, thenDragTo: last)
-        let moved = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label CONTAINS %@", "window-0"), object: last)
-        XCTAssertEqual(XCTWaiter.wait(for: [moved], timeout: 5), .completed)
-        XCTAssertTrue(first.label.contains("window-1"))
-        attachScreenshot(named: "windows-reordered-in-edit-mode")
-        done.tap()
-        XCTAssertFalse(app.buttons["terminal.window.remove.1"].exists)
-        app.buttons["terminal.windows.close"].tap()
-        app.buttons["terminal.windows"].tap()
-        XCTAssertTrue(last.waitForExistence(timeout: 3))
-        XCTAssertTrue(last.label.contains("window-0"))
-        last.tap()
-        XCTAssertTrue(waitForElementToDisappear(app.otherElements["terminal.windows.sheet"], timeout: 3))
-    }
-
-    func testPaneDeepLinkOpensTargetCopiesLinkAndAllowsRecording() throws {
-        app.launchEnvironment["REMUX_UI_TEST_REORDER_WINDOWS"] = "1"
-        app.launchEnvironment["REMUX_UI_TEST_VOICE_SHORTCUT"] = "1"
-        app.launchEnvironment["REMUX_DEBUG_DICTATION_TRANSCRIPT"] = "Linked pane recording"
-        launchSeededSimulatorTerminal()
-        XCUIDevice.shared.system.open(URL(string: "remuxdev://open?server=example.com&target=ui-test:2.0")!)
-        let windows = app.buttons["terminal.windows"]
-        let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Window 3 of 3"), object: windows)
-        XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 15), .completed)
-
-        app.buttons["terminal.panes"].tap()
-        let copy = app.buttons["terminal.pane.copy-link"]
-        XCTAssertTrue(copy.waitForExistence(timeout: 3))
-        copy.tap()
-        XCTAssertTrue(copy.label.contains("Copied"))
-        app.buttons["terminal.panes.close"].tap()
-        let copied = try XCTUnwrap(pasteIntoEmptyComposer())
-        let url = try XCTUnwrap(URL(string: copied))
-        let parts = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
-        XCTAssertEqual(parts.queryItems?.first(where: { $0.name == "target" })?.value, "=ui-test:@2.%2")
-        clearAndCloseComposer()
-
-        windows.tap()
-        app.buttons["terminal.window.tile.1"].tap()
-        XCTAssertEqual(windows.label, "Window 1 of 3")
-        app.buttons["terminal.panes"].tap()
-        XCUIDevice.shared.system.open(url)
-        let restored = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Window 3 of 3"), object: windows)
-        XCTAssertEqual(XCTWaiter.wait(for: [restored], timeout: 10), .completed)
-        XCTAssertTrue(waitForElementToDisappear(app.otherElements["terminal.panes.sheet"], timeout: 3))
-        app.buttons["uitest.voice-shortcut"].tap()
-        let stop = app.buttons["terminal.composer.dictation.stop"]
-        XCTAssertTrue(stop.waitForExistence(timeout: 5))
-        app.buttons["uitest.voice-shortcut"].tap()
-        XCTAssertTrue(waitForElementToDisappear(stop, timeout: 5))
-        XCTAssertEqual(app.textViews["terminal.composer.field"].value as? String, "Linked pane recording")
-        app.buttons["terminal.composer.toggle"].tap()
-        XCTAssertEqual(windows.label, "Window 3 of 3")
-        attachScreenshot(named: "deep-link-pane-ready-for-recording")
-    }
-
-    func testPaneDeepLinkColdLaunchAndMissingPaneError() {
-        app.launchEnvironment["REMUX_UI_TEST_REORDER_WINDOWS"] = "1"
-        launchSeededSimulatorTerminal()
-        app.terminate()
-        app.open(URL(string: "remuxdev://open?server=example.com&target=ui-test:2.0")!)
-        let windows = app.buttons["terminal.windows"]
-        let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Window 3 of 3"), object: windows)
-        XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 20), .completed)
-        XCTAssertFalse(app.otherElements["terminal.composer.bounds"].exists)
-
-        XCUIDevice.shared.system.open(URL(string: "remuxdev://open?server=example.com&target=ui-test:99.0")!)
-        let alert = app.alerts["Couldn’t Open Pane"]
-        XCTAssertTrue(alert.waitForExistence(timeout: 5))
-        XCTAssertTrue(alert.staticTexts["This window or pane is no longer available."].exists)
-        alert.buttons["OK"].firstMatch.tap()
-        XCTAssertEqual(windows.label, "Window 3 of 3")
-    }
-
-    func testComposerSendClosesComposerAndKeyboard() {
-        app.launchEnvironment["REMUX_UI_TEST_REORDER_WINDOWS"] = "1"
-        launchSeededSimulatorTerminal()
-        let toggle = app.buttons["terminal.composer.toggle"]
-        toggle.tap()
-        let field = app.textViews["terminal.composer.field"]
-        XCTAssertTrue(field.waitForExistence(timeout: 3))
-        field.tap()
-        XCTAssertNotNil(waitForKeyboardPresence(true, label: "composer keyboard before send"))
-        field.typeText("echo sent")
-        app.buttons["terminal.composer.send"].tap()
-
-        XCTAssertTrue(waitForElementToDisappear(field, timeout: 5))
-        XCTAssertTrue(waitForElementToDisappear(app.otherElements["terminal.composer.bounds"], timeout: 3))
-        XCTAssertNotNil(waitForKeyboardPresence(false, label: "keyboard dismissed after send"))
-        waitForLiveTerminalInputReady(timeout: 5)
-        attachScreenshot(named: "composer-and-keyboard-closed-after-send")
-
-        toggle.tap()
-        XCTAssertTrue(field.waitForExistence(timeout: 3))
-        XCTAssertEqual(field.value as? String, "")
-        XCTAssertNotNil(waitForKeyboardPresence(false, label: "reopened composer keeps keyboard hidden"))
-    }
-
-    func testVoiceComposerShortcutStartsRecordingInCurrentSession() {
-        let transcript = "Voice shortcut current session"
-        app.launchEnvironment["REMUX_DEBUG_DICTATION_TRANSCRIPT"] = transcript
-        app.launchEnvironment["REMUX_UI_TEST_VOICE_SHORTCUT"] = "1"
-        launchSeededSimulatorTerminal(attachesTmux: false)
-        let shortcut = app.buttons["uitest.voice-shortcut"]
-        XCTAssertTrue(shortcut.waitForExistence(timeout: 5))
-        shortcut.tap()
-
-        XCTAssertTrue(app.otherElements["terminal.composer.bounds"].waitForExistence(timeout: 5))
-        let stop = app.buttons["terminal.composer.dictation.stop"]
-        XCTAssertTrue(stop.waitForExistence(timeout: 5))
-        // The second press finishes transcription and leaves an editable draft.
-        shortcut.tap()
-        XCTAssertTrue(waitForElementToDisappear(stop, timeout: 5))
-        let field = app.textViews["terminal.composer.field"]
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
-        XCTAssertEqual(field.value as? String, transcript)
-        XCTAssertTrue(app.otherElements["terminal.composer.bounds"].exists)
-        // A subsequent press can begin another recording in the same composer.
-        shortcut.tap()
-        XCTAssertTrue(stop.waitForExistence(timeout: 3))
-        app.buttons["terminal.composer.dictation.cancel"].tap()
-        XCTAssertTrue(waitForElementToDisappear(stop, timeout: 5))
-        XCTAssertEqual(field.value as? String, transcript)
-    }
-
-    func testVoiceComposerShortcutColdLaunchResumesSessionAndRecords() {
-        let transcript = "Voice shortcut cold launch"
-        app.launchEnvironment["REMUX_DEBUG_DICTATION_TRANSCRIPT"] = transcript
-        app.launchEnvironment["REMUX_UI_TEST_VOICE_SHORTCUT"] = "1"
-        launchSeededSimulatorTerminal(attachesTmux: false)
-        app.terminate()
-        app.open(URL(string: "remuxdev://record")!)
-
-        XCTAssertTrue(app.otherElements["terminal.composer.bounds"].waitForExistence(timeout: 8))
-        let stop = app.buttons["terminal.composer.dictation.stop"]
-        XCTAssertTrue(stop.waitForExistence(timeout: 5))
-        app.buttons["uitest.voice-shortcut"].tap()
-        XCTAssertTrue(waitForElementToDisappear(stop, timeout: 5))
-        let field = app.textViews["terminal.composer.field"]
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
-        XCTAssertEqual(field.value as? String, transcript)
     }
 
     func testComposerDictationStopAndCancelFlow() {
@@ -630,7 +776,30 @@ final class RemuxAppUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["No speech detected. Try again."].exists)
     }
 
-    func testComposerTogglePreservesKeyboardWhileReservingComposerViewport() {
+    /// On a tmux session the Tabs sheet covers the terminal, which gives up the keyboard under it and gets it
+    /// back when the sheet closes. A responder left under a sheet has UIKit bring its keyboard back over the
+    /// sheet for anything there that reloads input views, as a menu's list does.
+    func testTheTerminalGivesUpTheKeyboardUnderTheTabsSheet() {
+        launchSeededSimulatorTerminal()
+        let terminal = app.otherElements["terminal.screen"]
+        XCTAssertTrue(terminal.waitForExistence(timeout: 5))
+        terminal.tap()
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "terminal keyboard before Tabs"))
+        XCTAssertTrue(waitForTerminalFirstResponder(true), "The terminal didn't take the keyboard.")
+
+        openWindowsSheet()
+        XCTAssertNotNil(waitForKeyboardPresence(false, label: "Tabs over the terminal"))
+        XCTAssertTrue(waitForTerminalFirstResponder(false), "The terminal kept the keyboard under Tabs.")
+
+        let close = app.buttons["terminal.windows.close"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "terminal keyboard after Tabs"))
+        XCTAssertTrue(waitForTerminalFirstResponder(true), "The terminal didn't get the keyboard back after Tabs.")
+    }
+
+    func testComposerTogglePreservesKeyboardAndTerminalSize() {
         launchSeededSimulatorTerminal()
 
         let terminal = app.otherElements["terminal.screen"]
@@ -650,7 +819,8 @@ final class RemuxAppUITests: XCTestCase {
         guard let hiddenOpenContinuity = waitForKeyboardContinuity(owner: "none") else {
             return
         }
-        XCTAssertNotEqual(hiddenOpenContinuity.effectiveViewport, hiddenContinuity.effectiveViewport)
+        // The composer covers the bottom of the terminal, which keeps its size.
+        XCTAssertEqual(hiddenOpenContinuity.effectiveViewport, hiddenContinuity.effectiveViewport)
         XCTAssertNotEqual(hiddenOpenContinuity.bottomChrome, hiddenContinuity.bottomChrome)
 
         composerToggle.tap()
@@ -673,6 +843,11 @@ final class RemuxAppUITests: XCTestCase {
         guard let initialContinuity = waitForKeyboardContinuity(owner: "terminal") else {
             return
         }
+        XCTAssertEqual(
+            initialContinuity.effectiveViewport,
+            hiddenContinuity.effectiveViewport,
+            "The keyboard covers the terminal instead of resizing it."
+        )
 
         composerToggle.tap()
         XCTAssertTrue(composerField.waitForExistence(timeout: 3))
@@ -682,14 +857,13 @@ final class RemuxAppUITests: XCTestCase {
         }
         XCTAssertEqual(composerContinuity.willHideCount, initialContinuity.willHideCount)
         XCTAssertEqual(keyboard.frame, initialKeyboardFrame)
-        XCTAssertNotEqual(
+        XCTAssertEqual(
             composerContinuity.effectiveViewport,
             initialContinuity.effectiveViewport,
-            "Opening the composer must reserve its full height from the terminal viewport "
+            "Opening the composer covers the terminal instead of resizing it: "
                 + "from live=\(initialContinuity.liveViewport), effective=\(initialContinuity.effectiveViewport) "
                 + "to live=\(composerContinuity.liveViewport), effective=\(composerContinuity.effectiveViewport); "
-                + "bottomChrome \(initialContinuity.bottomChrome) → \(composerContinuity.bottomChrome), "
-                + "safeAreaBottom \(initialContinuity.safeAreaBottom) → \(composerContinuity.safeAreaBottom)."
+                + "bottomChrome \(initialContinuity.bottomChrome) → \(composerContinuity.bottomChrome)."
         )
         composerField.typeText("Keep this draft")
         XCTAssertEqual(composerField.value as? String, "Keep this draft")
@@ -838,6 +1012,7 @@ final class RemuxAppUITests: XCTestCase {
         let closeButton = app.buttons["terminal.composer.toggle"]
         let micButton = app.buttons["terminal.composer.mic"]
         let sendButton = app.buttons["terminal.composer.send"]
+        XCTAssertEqual(attachmentButton.label, "Add attachment")
         XCTAssertLessThanOrEqual(composerField.frame.maxY, attachmentButton.frame.minY)
         XCTAssertEqual(attachmentButton.frame.midY, closeButton.frame.midY, accuracy: 1)
         XCTAssertEqual(attachmentButton.frame.midY, micButton.frame.midY, accuracy: 1)
@@ -850,6 +1025,257 @@ final class RemuxAppUITests: XCTestCase {
         XCTAssertTrue(keyboard.exists)
         XCTAssertTrue(waitForSoftwareKeyboardOnScreen(timeout: 1))
         attachScreenshot(named: "composer-multiline-keyboard-stable")
+    }
+
+    func testComposerAttachmentMenuOpensWithKeyboardUpAndKeepsIt() {
+        launchSeededSimulatorTerminal()
+        XCTAssertTrue(app.otherElements["terminal.screen"].waitForExistence(timeout: 5))
+        hideKeyboardIfPresent()
+        let composerToggle = app.buttons["terminal.composer.toggle"]
+        XCTAssertTrue(composerToggle.waitForExistence(timeout: 5))
+        composerToggle.tap()
+        let composerField = app.textViews["terminal.composer.field"]
+        XCTAssertTrue(composerField.waitForExistence(timeout: 3))
+        composerField.tap()
+        XCTAssertTrue(waitForSoftwareKeyboardOnScreen(timeout: 3))
+
+        let attachmentButton = app.buttons["terminal.composer.attachments"]
+        let photosRow = app.buttons["terminal.composer.attachments.photos"]
+        let filesRow = app.buttons["terminal.composer.attachments.files"]
+        let keyboard = app.keyboards.firstMatch
+        let composerBounds = app.descendants(matching: .any)["terminal.composer.bounds"].firstMatch
+
+        attachmentButton.tap()
+        XCTAssertTrue(photosRow.waitForExistence(timeout: 2))
+        XCTAssertEqual(photosRow.label, "Photos")
+        XCTAssertEqual(filesRow.label, "Files")
+        XCTAssertLessThan(photosRow.frame.maxY, filesRow.frame.maxY)
+        XCTAssertTrue(keyboard.exists, "Opening the menu must leave the keyboard up.")
+        attachScreenshot(named: "composer-attachment-menu-keyboard-up")
+
+        // On iOS 26 and 27 the app's own menu hangs below the composer over the keyboard, and a touch on the keys
+        // closes it and types nothing. On other versions the + opens Apple's standard menu.
+        if Self.showsTheAppsOwnAttachmentMenu {
+            XCTAssertEqual(
+                filesRow.frame.minX,
+                composerBounds.frame.minX,
+                accuracy: 1,
+                "The menu starts at the composer's left edge."
+            )
+            XCTAssertGreaterThan(
+                filesRow.frame.maxY,
+                composerBounds.frame.maxY,
+                "The menu hangs below the composer."
+            )
+            keyboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)).tap()
+            XCTAssertTrue(photosRow.waitForNonExistence(timeout: 2))
+            XCTAssertTrue(
+                app.staticTexts["terminal.composer.placeholder"].exists,
+                "The key under the touch must not type."
+            )
+            XCTAssertTrue(keyboard.exists)
+            attachmentButton.tap()
+            XCTAssertTrue(photosRow.waitForExistence(timeout: 2))
+        }
+
+        // A tap or a drag on the terminal closes it too.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.2)).tap()
+        XCTAssertTrue(photosRow.waitForNonExistence(timeout: 2))
+        XCTAssertTrue(keyboard.exists)
+        attachmentButton.tap()
+        XCTAssertTrue(photosRow.waitForExistence(timeout: 2))
+        let terminalDrag = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15))
+        terminalDrag.press(forDuration: 0.05, thenDragTo: terminalDrag.withOffset(CGVector(dx: 0, dy: 120)))
+        XCTAssertTrue(photosRow.waitForNonExistence(timeout: 2), "A drag outside the menu closes it.")
+        XCTAssertTrue(keyboard.exists)
+
+        // Photos opens the picker; cancelling it gives the keyboard back to the composer.
+        attachmentButton.tap()
+        XCTAssertTrue(photosRow.waitForExistence(timeout: 2))
+        photosRow.tap()
+        let cancelPicker = app.buttons["Cancel"].firstMatch
+        XCTAssertTrue(cancelPicker.waitForExistence(timeout: 10))
+        cancelPicker.tap()
+        XCTAssertTrue(waitForSoftwareKeyboardOnScreen(timeout: 5))
+        XCTAssertFalse(photosRow.exists)
+
+        // With the keyboard down the menu is drawn in the composer, above the bottom of the screen, and a tap on the
+        // terminal closes it without bringing the keyboard back.
+        let handle = app.descendants(matching: .any)["terminal.composer.keyboard-dismiss"]
+        XCTAssertTrue(handle.waitForExistence(timeout: 3))
+        let dragStart = handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        dragStart.press(forDuration: 0.05, thenDragTo: dragStart.withOffset(CGVector(dx: 0, dy: 14)))
+        XCTAssertNotNil(waitForKeyboardPresence(false, label: "attachment menu, keyboard down"))
+        attachmentButton.tap()
+        XCTAssertTrue(photosRow.waitForExistence(timeout: 2))
+        XCTAssertLessThanOrEqual(filesRow.frame.maxY, app.frame.maxY, "The menu fits above the bottom of the screen.")
+        if Self.showsTheAppsOwnAttachmentMenu {
+            XCTAssertEqual(filesRow.frame.minX, composerBounds.frame.minX, accuracy: 1)
+        }
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.2)).tap()
+        XCTAssertTrue(photosRow.waitForNonExistence(timeout: 2))
+        XCTAssertFalse(isSoftwareKeyboardOnScreen(keyboard), "Closing the menu leaves the keyboard down.")
+    }
+
+    /// The iOS versions on which the app draws its own attachment menu (`GhosttyKeyboardWindowTracker.isSupported`).
+    private static var showsTheAppsOwnAttachmentMenu: Bool {
+        if #available(iOS 28.0, *) { return false }
+        if #available(iOS 26.0, *) { return true }
+        return false
+    }
+
+    /// The viewer acts on the attachment it shows: opening a chip shows that attachment, markup keeps it in view, and
+    /// Remove takes out the one in view. The picture on screen is read from a screenshot, since the selection alone
+    /// can name one attachment while another is shown.
+    func testAttachmentViewerActsOnTheAttachmentItShows() {
+        launchSeededSimulatorTerminal()
+        XCTAssertTrue(app.otherElements["terminal.screen"].waitForExistence(timeout: 5))
+        hideKeyboardIfPresent()
+        app.buttons["terminal.composer.toggle"].tap()
+        let field = app.textViews["terminal.composer.field"]
+        XCTAssertTrue(field.waitForExistence(timeout: 3))
+        field.tap()
+        field.typeText("draft")
+        pasteSolidPicture(.red, into: field)
+        pasteSolidPicture(.blue, into: field)
+
+        let chips = app.buttons.matching(NSPredicate(format: "label == %@", "Preview Pasted image"))
+        XCTAssertTrue(waitForCount(of: chips, toBe: 2, timeout: 10))
+        // Compared after the viewer closes; what typing put there is not this test's concern.
+        let draft = field.value as? String
+        let secondChip = chips.element(boundBy: 1)
+        XCTAssertTrue(waitUntil(secondChip, isEnabled: true, timeout: 10))
+        secondChip.tap()
+        let markup = app.buttons["terminal.attachments.preview.markup-selected"]
+        XCTAssertTrue(markup.waitForExistence(timeout: 5))
+        XCTAssertEqual(solidPictureInView(), .blue, "Opening the second chip shows the second picture.")
+
+        let pager = app.descendants(matching: .any)["terminal.attachments.preview.pager"].firstMatch
+        pager.swipeRight()
+        XCTAssertTrue(waitForSolidPicture(.red, timeout: 8), "Swiping right shows the first picture.")
+        pager.swipeLeft()
+        XCTAssertTrue(waitForSolidPicture(.blue, timeout: 8), "Swiping left shows the second picture again.")
+
+        markup.tap()
+        let cancel = app.buttons["terminal.attachments.markup.cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.tap()
+        XCTAssertTrue(markup.waitForExistence(timeout: 5))
+        XCTAssertEqual(solidPictureInView(), .blue, "Cancelling markup keeps the same picture in view.")
+
+        // A stroke away from the middle, saved.
+        let canvas = app.descendants(matching: .any)["terminal.attachments.markup.canvas"]
+        let undo = app.buttons["terminal.attachments.markup.undo"]
+        let done = app.buttons["terminal.attachments.markup.done"]
+        markup.tap()
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+        drawStroke(on: canvas)
+        XCTAssertTrue(waitUntil(undo, isEnabled: true, timeout: 3), "A stroke can be undone.")
+        attachScreenshot(named: "attachment-markup-palette")
+        done.tap()
+        XCTAssertTrue(markup.waitForExistence(timeout: 5))
+        XCTAssertEqual(solidPictureInView(), .blue, "Saving markup keeps the same picture in view.")
+
+        // Undo reaches only this markup's strokes: not the one saved before, nor the draft typed before it.
+        markup.tap()
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+        drawStroke(on: canvas)
+        XCTAssertTrue(waitUntil(undo, isEnabled: true, timeout: 3))
+        undo.tap()
+        XCTAssertTrue(
+            waitUntil(undo, isEnabled: false, timeout: 3),
+            "With its one stroke undone, markup has nothing left to undo."
+        )
+        done.tap()
+        XCTAssertTrue(markup.waitForExistence(timeout: 5))
+        XCTAssertEqual(solidPictureInView(), .blue)
+
+        app.buttons["terminal.attachments.preview.remove"].tap()
+        XCTAssertTrue(waitForCount(of: app.buttons.matching(identifier: "terminal.attachments.preview.thumbnail"), toBe: 0, timeout: 5))
+        XCTAssertEqual(solidPictureInView(), .red, "Remove takes out the picture in view and shows the other.")
+        app.buttons["terminal.attachments.preview.close"].firstMatch.tap()
+        XCTAssertTrue(waitForCount(of: chips, toBe: 1, timeout: 5))
+        XCTAssertEqual(field.value as? String, draft, "The viewer leaves the draft as it was.")
+    }
+
+    private enum SolidPicture: Equatable {
+        case red, blue
+
+        var color: UIColor {
+            switch self {
+            case .red: UIColor(red: 1, green: 0, blue: 0, alpha: 1)
+            case .blue: UIColor(red: 0, green: 0, blue: 1, alpha: 1)
+            }
+        }
+    }
+
+    /// Pastes a solid picture with the field's own Paste, as a person would.
+    private func pasteSolidPicture(_ picture: SolidPicture, into field: XCUIElement) {
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 300)).pngData { context in
+            picture.color.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+        }
+        UIPasteboard.general.setData(png, forPasteboardType: "public.png")
+        field.press(forDuration: 1.0)
+        let paste = app.menuItems["Paste"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 3))
+        paste.tap()
+    }
+
+    /// Which solid picture fills the middle of the screen, or nil for anything else.
+    private func solidPictureInView() -> SolidPicture? {
+        let screenshot = XCUIScreen.main.screenshot().image
+        guard let image = screenshot.cgImage else { return nil }
+        let center = CGRect(x: image.width / 2, y: image.height / 2, width: 1, height: 1)
+        guard let pixel = image.cropping(to: center) else { return nil }
+        var rgba = [UInt8](repeating: 0, count: 4)
+        let drawn = rgba.withUnsafeMutableBytes { buffer in
+            guard let context = CGContext(
+                data: buffer.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            context.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return true
+        }
+        guard drawn else { return nil }
+        let (red, blue) = (Int(rgba[0]), Int(rgba[2]))
+        if red > 180, blue < 80 { return .red }
+        if blue > 180, red < 80 { return .blue }
+        return nil
+    }
+
+    /// A short stroke on the left of the picture, which fills the width of the screen in the middle of it, clear of
+    /// the middle the picture checks read.
+    private func drawStroke(on canvas: XCUIElement) {
+        canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.42))
+            .press(forDuration: 0.1, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.46)))
+    }
+
+    private func waitUntil(_ element: XCUIElement, isEnabled: Bool, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if element.exists, element.isEnabled == isEnabled { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        return element.exists && element.isEnabled == isEnabled
+    }
+
+    private func waitForSolidPicture(_ picture: SolidPicture, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if solidPictureInView() == picture { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        return solidPictureInView() == picture
+    }
+
+    private func waitForCount(of query: XCUIElementQuery, toBe count: Int, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if query.count == count { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        return query.count == count
     }
 
     func testCanKeepMultipleSimulatorSessionsActive() {
@@ -911,6 +1337,23 @@ final class RemuxAppUITests: XCTestCase {
         XCTAssertEqual(legacyRSAHostKeys.label, "Allow older RSA host keys")
     }
 
+    func testSettingsShowHapticsSwitchesOnByDefault() {
+        launchSimulatorApp()
+        XCTAssertTrue(app.buttons["library.settings"].waitForExistence(timeout: 5))
+        app.buttons["library.settings"].tap()
+
+        let bellsAndAgents = app.switches["settings.haptics.bells-and-agents"]
+        let keysAndButtons = app.switches["settings.haptics.keys-and-buttons"]
+        for _ in 0..<3 where !keysAndButtons.isHittable {
+            settingsForm.swipeUp()
+        }
+        XCTAssertTrue(bellsAndAgents.waitForExistence(timeout: 2))
+        XCTAssertTrue(keysAndButtons.waitForExistence(timeout: 2))
+        XCTAssertEqual(bellsAndAgents.value as? String, "1")
+        XCTAssertEqual(keysAndButtons.value as? String, "1")
+        attachScreenshot(named: "settings-haptics")
+    }
+
     func testFreshPhoneInstallShowsMultipaneZoomDefaultEnabled() {
         launchSimulatorApp()
         XCTAssertTrue(app.buttons["library.settings"].waitForExistence(timeout: 5))
@@ -941,6 +1384,167 @@ final class RemuxAppUITests: XCTestCase {
         attachScreenshot(named: "settings-shortcuts-shared-chrome")
     }
 
+    func testToolbarKeyPagesSwipeArmAndOpenShortcuts() {
+        launchSeededSimulatorTerminal()
+
+        let keys = (0..<9).map { app.buttons["terminal.toolbar-key.\($0)"] }
+        XCTAssertEqual(keys.prefix(3).map { $0.label }, ["Control", "Escape", "Tab"])
+        XCTAssertTrue(isOnShownKeyPage(keys[0]))
+        XCTAssertFalse(isOnShownKeyPage(keys[3]))
+        attachScreenshot(named: "toolbar-key-pages-1-keyboard-hidden")
+
+        // A swipe that starts on a key changes page instead of pressing it. The second page answers prompts.
+        swipeToolbarKeys(from: keys[1], toLeft: true)
+        XCTAssertTrue(waitUntilOnShownPage(keys[3]))
+        XCTAssertEqual(keys[3..<6].map { $0.label }, ["Enter", "Up Arrow", "Down Arrow"])
+        XCTAssertFalse(isOnShownKeyPage(keys[0]))
+        attachScreenshot(named: "toolbar-key-pages-2-keyboard-hidden")
+
+        swipeToolbarKeys(from: keys[4], toLeft: true)
+        XCTAssertTrue(waitUntilOnShownPage(keys[6]))
+        XCTAssertEqual(keys.suffix(3).map { $0.label }, ["Shift + Tab", "Alt", "Shift"])
+        XCTAssertFalse(isOnShownKeyPage(keys[3]))
+        attachScreenshot(named: "toolbar-key-pages-3-keyboard-hidden")
+
+        // An armed key stays armed on another page, ready for that page's keys.
+        keys[8].tap()
+        XCTAssertEqual(keys[8].value as? String, "Armed")
+        attachScreenshot(named: "toolbar-key-pages-3-shift-armed")
+        swipeToolbarKeys(from: keys[6], toLeft: false)
+        XCTAssertTrue(waitUntilOnShownPage(keys[3]))
+        XCTAssertEqual(keys[8].value as? String, "Armed")
+        attachScreenshot(named: "toolbar-key-pages-2-shift-armed-on-page-3")
+        swipeToolbarKeys(from: keys[4], toLeft: true)
+        XCTAssertTrue(waitUntilOnShownPage(keys[6]))
+        keys[8].tap()
+        XCTAssertNotEqual(keys[8].value as? String, "Armed")
+
+        // Alt brings the keyboard up, as Control does.
+        keys[7].tap()
+        XCTAssertEqual(keys[7].value as? String, "Armed")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        keys[7].tap()
+
+        // Every page's first key opens Shortcuts when held.
+        swipeToolbarKeys(from: keys[7], toLeft: false)
+        XCTAssertTrue(waitUntilOnShownPage(keys[3]))
+        keys[3].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 1.2)
+        XCTAssertTrue(app.buttons["terminal.shortcuts.settings"].waitForExistence(timeout: 2))
+        attachScreenshot(named: "toolbar-key-pages-2-first-key-shortcuts")
+    }
+
+    /// The keys are narrower in landscape than in portrait on a wide phone, so a page is narrower too; turning the
+    /// phone keeps the page on show whole, its first key at the group's leading edge, as it was before turning.
+    func testToolbarKeyPageStaysWholeWhenThePhoneTurns() {
+        XCUIDevice.shared.orientation = .portrait
+        addTeardownBlock { XCUIDevice.shared.orientation = .portrait }
+        launchSeededSimulatorTerminal()
+        let keys = (0..<9).map { app.buttons["terminal.toolbar-key.\($0)"] }
+        let group = app.scrollViews["terminal.toolbar-keys"]
+        XCTAssertTrue(keys[0].waitForExistence(timeout: 5))
+        swipeToolbarKeys(from: keys[1], toLeft: true)
+        XCTAssertTrue(waitUntilOnShownPage(keys[3]))
+        swipeToolbarKeys(from: keys[4], toLeft: true)
+        XCTAssertTrue(waitUntilOnShownPage(keys[6]))
+
+        func assertPageThreeWhole(_ when: String) {
+            RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+            attachScreenshot(named: "toolbar-page-3-\(when)")
+            XCTAssertEqual(keys[6].frame.minX, group.frame.minX, accuracy: 0.5, "Page 3's first key isn't at the group's edge \(when)")
+            XCTAssertEqual(keys[8].frame.maxX, group.frame.maxX, accuracy: 0.5, "Page 3's last key isn't at the group's edge \(when)")
+        }
+        assertPageThreeWhole("in portrait")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        assertPageThreeWhole("in landscape")
+        XCUIDevice.shared.orientation = .portrait
+        assertPageThreeWhole("back in portrait")
+    }
+
+    /// A swipe that starts on any key of the page turns the page and presses nothing: the key's press feedback starts
+    /// at touch-down, and the swipe still belongs to the page scroll view.
+    func testToolbarSwipeFromEveryKeyTurnsPage() {
+        launchSeededSimulatorTerminal()
+        let keys = (0..<6).map { app.buttons["terminal.toolbar-key.\($0)"] }
+        XCTAssertTrue(keys[0].waitForExistence(timeout: 5))
+        for slot in 0..<3 {
+            swipeToolbarKeys(from: keys[slot], toLeft: true)
+            XCTAssertTrue(waitUntilOnShownPage(keys[3]), "A swipe from key \(slot) didn't turn the page")
+            XCTAssertNotEqual(keys[0].value as? String, "Armed", "A swipe from key \(slot) armed ctrl")
+            swipeToolbarKeys(from: keys[4], toLeft: false)
+            XCTAssertTrue(waitUntilOnShownPage(keys[0]))
+        }
+    }
+
+    /// A key answers anywhere in its frame, not only inside its smaller armed disc: its corners, outside the disc, arm
+    /// and disarm it.
+    func testToolbarKeyCornersOutsideTheDiscStillTap() {
+        launchSeededSimulatorTerminal()
+        let ctrl = app.buttons["terminal.toolbar-key.0"]
+        XCTAssertTrue(ctrl.waitForExistence(timeout: 5))
+        let frame = ctrl.frame
+        let inset: CGFloat = 1.5
+        XCTAssertGreaterThan(hypot(frame.width / 2 - inset, frame.height / 2 - inset), 16, "The corners aren't outside the disc")
+        let origin = ctrl.coordinate(withNormalizedOffset: .zero)
+
+        origin.withOffset(CGVector(dx: inset, dy: inset)).tap()
+        XCTAssertEqual(ctrl.value as? String, "Armed")
+        origin.withOffset(CGVector(dx: frame.width - inset, dy: frame.height - inset)).tap()
+        XCTAssertNotEqual(ctrl.value as? String, "Armed")
+    }
+
+    /// The first time the keys have a second page they glide toward it and back, or stay still under Reduce Motion
+    /// (REMUX_EXPECT_REDUCE_MOTION=1, with Reduce Motion set on the simulator beforehand).
+    func testToolbarFirstTimeGlide() {
+        let reduceMotion = ProcessInfo.processInfo.environment["REMUX_EXPECT_REDUCE_MOTION"] == "1"
+        // As on a first run: the glide hasn't played.
+        app.launchArguments = ["-terminal.toolbar.pagesGlideShown", "NO"]
+        app.launchEnvironment.merge(
+            [
+                "REMUX_UI_TEST_TOOLBAR_GLIDE": "1",
+                "REMUX_UI_TEST_INPUT_READY": "1",
+                "REMUX_UI_TESTING": "1",
+                "REMUX_DEBUG_SEED_CONNECTION": "1",
+                "REMUX_DEBUG_SERVER_NAME": "UI Test Server",
+                "REMUX_DEBUG_SERVER_HOST": "example.com",
+                "REMUX_DEBUG_SERVER_USERNAME": "tester",
+                "REMUX_DEBUG_SERVER_PASSWORD": "password",
+                "REMUX_DEBUG_TMUX_SESSION": "ui-test",
+            ],
+            uniquingKeysWith: { _, new in new }
+        )
+        app.launch()
+        let session = app.descendants(matching: .any)["library.session.resume"].firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 5))
+        session.tap()
+
+        // Sampled from the tap on, with no waits, which would let the glide pass unseen; it starts once the
+        // session's keys are usable.
+        let travel = sideTravel(of: app.buttons["terminal.toolbar-key.0"], for: 6)
+        if reduceMotion {
+            XCTAssertLessThan(travel, 1, "The keys moved under Reduce Motion")
+        } else {
+            XCTAssertGreaterThan(travel, 15, "The keys didn't glide")
+        }
+    }
+
+    /// Finds how long the first key must be held before Shortcuts opens, by pressing for longer each time.
+    func testFirstKeyHoldThresholdSweep() {
+        launchSeededSimulatorTerminal()
+        let durations = ProcessInfo.processInfo.environment["REMUX_HOLD_SWEEP_FINE"] == "1"
+            ? [0.34, 0.36, 0.38, 0.40, 0.42, 0.44, 0.46, 0.50]
+            : [0.30, 0.35, 0.40, 0.45, 0.50, 0.60, 0.70]
+        let lines = sweepFirstKeyHold(durations)
+        if durations.contains(0.30) {
+            XCTAssertTrue(lines.contains("0.30 s: no"), "a 0.3 s press opened Shortcuts")
+        }
+        XCTAssertTrue(lines.contains("0.50 s: opened"), "a 0.5 s hold didn't open Shortcuts")
+        let note = XCTAttachment(string: lines.joined(separator: "\n"))
+        note.name = "hold-sweep"
+        note.lifetime = .keepAlways
+        add(note)
+        print("HOLD_SWEEP\n" + lines.joined(separator: "\n"))
+    }
+
     func testSettingsConfigureAndResetToolbarKeys() {
         launchSimulatorApp()
         XCTAssertTrue(app.buttons["library.settings"].waitForExistence(timeout: 5))
@@ -951,45 +1555,68 @@ final class RemuxAppUITests: XCTestCase {
             settingsForm.swipeUp()
         }
         XCTAssertTrue(toolbarKeys.waitForExistence(timeout: 2))
-        XCTAssertEqual(toolbarKeys.value as? String, "Control, Escape, Tab")
+        XCTAssertEqual(
+            toolbarKeys.value as? String,
+            "Page 1: Control, Escape, Tab. Page 2: Enter, Up Arrow, Down Arrow. Page 3: Shift + Tab, Alt, Shift"
+        )
         attachScreenshot(named: "settings-toolbar-keys-row-default")
         toolbarKeys.tap()
 
         XCTAssertTrue(app.navigationBars["Toolbar Keys"].waitForExistence(timeout: 2))
-        let first = app.buttons["settings.toolbar-keys.slot.0"]
-        let second = app.buttons["settings.toolbar-keys.slot.1"]
-        let third = app.buttons["settings.toolbar-keys.slot.2"]
-        XCTAssertEqual(first.value as? String, "Control")
-        XCTAssertEqual(second.value as? String, "Escape")
-        XCTAssertEqual(third.value as? String, "Tab")
+        let slots = (0..<9).map { app.buttons["settings.toolbar-keys.slot.\($0)"] }
+        XCTAssertEqual(slots.map { $0.value as? String }, [
+            "Control", "Escape", "Tab", "Enter", "Up Arrow", "Down Arrow", "Shift + Tab", "Alt", "Shift",
+        ])
         attachScreenshot(named: "settings-toolbar-keys-default")
 
-        first.tap()
-        XCTAssertTrue(app.navigationBars["First Key"].waitForExistence(timeout: 2))
-        attachScreenshot(named: "settings-toolbar-keys-picker")
-        selectToolbarKey("Page Down")
-        XCTAssertEqual(first.value as? String, "Page Down")
-
-        second.tap()
-        XCTAssertTrue(app.navigationBars["Second Key"].waitForExistence(timeout: 2))
-        selectToolbarKey("Page Down")
-        XCTAssertEqual(second.value as? String, "Page Down")
-
-        third.tap()
-        XCTAssertTrue(app.navigationBars["Third Key"].waitForExistence(timeout: 2))
-        selectToolbarKey("Home")
-        XCTAssertEqual(third.value as? String, "Home")
+        chooseToolbarKey(slot: 0, "pageDown")
+        XCTAssertEqual(slots[0].value as? String, "Page Down")
+        attachScreenshot(named: "settings-toolbar-keys-panel")
+        chooseToolbarKey(slot: 1, "control+c", holding: "control")
+        XCTAssertEqual(slots[1].value as? String, "Control + c")
+        XCTAssertTrue(app.navigationBars["Ctrl + Key"].staticTexts["Page 1 · Second Key"].exists)
+        chooseToolbarKey(slot: 2, "alt+shift+p", holding: "alt", capitals: true)
+        XCTAssertEqual(slots[2].value as? String, "Alt + Shift + P")
+        chooseToolbarKey(slot: 3, "shift+arrowUp", holding: "shift")
+        XCTAssertEqual(slots[3].value as? String, "Shift + Up Arrow")
+        chooseToolbarKey(slot: 5, "control+shift+c", holding: "control", capitals: true)
+        XCTAssertEqual(slots[5].value as? String, "Control + Shift + C")
+        // A slot holding a combination opens on all the keys, with its modifier's way into the combinations lit.
+        openToolbarKeyPanel(slot: 1)
+        let combinations = ["control", "alt", "shift"].map { app.buttons["settings.toolbar-keys.combinations.\($0)"] }
+        XCTAssertTrue(combinations[0].waitForExistence(timeout: 2))
+        XCTAssertEqual(combinations.map { $0.value as? String }, ["Control + c", "", ""])
+        XCTAssertEqual(combinations.map { $0.isSelected }, [true, false, false])
+        attachScreenshot(named: "settings-toolbar-keys-panel-combination")
+        chooseToolbarCharacter(slot: 4, "/", refusing: " ")
+        XCTAssertEqual(slots[4].value as? String, "/")
+        // A slot holding a character opens the alert on it; the character typed replaces it.
+        chooseToolbarCharacter(slot: 4, "|", over: "/")
+        XCTAssertEqual(slots[4].value as? String, "|")
+        // The last page's card sits lowest, where on a small phone the panel opens over it.
+        chooseToolbarKey(slot: 8, "home")
+        XCTAssertEqual(slots[8].value as? String, "Home")
+        closeToolbarKeyPanel()
         attachScreenshot(named: "settings-toolbar-keys-customized")
 
         let reset = app.buttons["settings.toolbar-keys.reset"]
         XCTAssertTrue(reset.waitForExistence(timeout: 2))
         reset.tap()
+        let confirm = app.alerts["Reset Toolbar Keys?"].buttons["Reset"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 2))
+        confirm.tap()
 
-        XCTAssertEqual(first.value as? String, "Control")
-        XCTAssertEqual(second.value as? String, "Escape")
-        XCTAssertEqual(third.value as? String, "Tab")
+        XCTAssertEqual(slots.prefix(5).map { $0.value as? String }, ["Control", "Escape", "Tab", "Enter", "Up Arrow"])
         XCTAssertFalse(reset.exists)
         attachScreenshot(named: "settings-toolbar-keys-reset")
+
+        // The footnote under the panel's pages is the way to Shortcuts.
+        openToolbarKeyPanel(slot: 0)
+        let footnote = app.buttons["settings.toolbar-keys.shortcuts-footnote"]
+        XCTAssertTrue(footnote.waitForExistence(timeout: 2))
+        footnote.tap()
+        XCTAssertTrue(app.navigationBars["Shortcuts"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.descendants(matching: .any)["settings.toolbar-keys.panel"].exists)
     }
 
     func testPrivateKeyAuthenticationFlowShowsActionsUntilKeySelected() {
@@ -1025,8 +1652,8 @@ final class RemuxAppUITests: XCTestCase {
 
         let inlineStatus = app.staticTexts["connection.private-key.install-status"]
         XCTAssertTrue(inlineStatus.waitForExistence(timeout: 5))
-        XCTAssertEqual(inlineStatus.label, "Installed on host")
-        XCTAssertFalse(app.navigationBars["Install on Host"].exists)
+        XCTAssertEqual(inlineStatus.label, "Installed")
+        XCTAssertFalse(app.navigationBars["Install on Server"].exists)
         XCTAssertFalse(app.buttons["connection.private-key.install-cancel"].exists)
         XCTAssertTrue(app.buttons["connection.private-key.install"].exists)
         XCTAssertTrue(app.buttons["connection.private-key.install"].isEnabled)
@@ -1136,7 +1763,7 @@ final class RemuxAppUITests: XCTestCase {
         let inlineStatus = app.staticTexts["connection.private-key.install-status"]
         XCTAssertTrue(inlineStatus.waitForExistence(timeout: 5))
         XCTAssertEqual(inlineStatus.label, "Already installed")
-        XCTAssertFalse(app.navigationBars["Install on Host"].exists)
+        XCTAssertFalse(app.navigationBars["Install on Server"].exists)
         XCTAssertFalse(app.buttons["connection.private-key.install-cancel"].exists)
         XCTAssertTrue(app.buttons["connection.private-key.install"].exists)
         XCTAssertTrue(app.buttons["connection.private-key.install"].isEnabled)
@@ -1206,6 +1833,120 @@ final class RemuxAppUITests: XCTestCase {
         )
     }
 
+    /// The bytes the second key page sends, read raw in the pane: a swipe that starts on a key sends nothing, and
+    /// Shift-Tab, Alt, Shift and Alt+Return send what a terminal sends for them.
+    func testLiveToolbarKeyPagesSendTheirBytesWhenConfigured() throws {
+        let sessionName = try generatedLiveLatencySessionName("key-pages")
+        defer {
+            cleanupGeneratedLiveLatencySessionIfPossible(sessionName)
+        }
+
+        try launchLiveSSHAppIfConfigured(traceRuntime: true, sessionNameOverride: sessionName)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60)
+        let keys = (0..<9).map { app.buttons["terminal.toolbar-key.\($0)"] }
+        XCTAssertTrue(keys[0].waitForExistence(timeout: 5))
+
+        func expectBytes(_ marker: String, _ expected: String, then act: () -> Void) {
+            expectLiveBytes(marker, expected, sessionName: sessionName, then: act)
+        }
+
+        // The third page holds Shift-Tab, Alt and Shift; swiping to it sends nothing.
+        expectBytes("SWIPE_SENDS_NOTHING", "b\"\"") {
+            swipeToolbarKeys(from: keys[1], toLeft: true)
+            XCTAssertTrue(waitUntilOnShownPage(keys[3]))
+            swipeToolbarKeys(from: keys[4], toLeft: true)
+            XCTAssertTrue(waitUntilOnShownPage(keys[6]))
+        }
+        expectBytes("SHIFT_TAB", "b\"\\x1b[Z\"") {
+            keys[6].tap()
+        }
+        expectBytes("ALT_B", "b\"\\x1bb\"") {
+            keys[7].tap()
+            app.typeText("b")
+        }
+        expectBytes("SHIFT_A", "b\"A\"") {
+            keys[8].tap()
+            app.typeText("a")
+        }
+        expectBytes("ALT_RETURN", "b\"\\x1b\\r\"") {
+            keys[7].tap()
+            app.typeText("\n")
+        }
+        expectBytes("HOLD_SENDS_NOTHING", "b\"\"") {
+            keys[6].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 1.2)
+            XCTAssertTrue(app.buttons["terminal.shortcuts.settings"].waitForExistence(timeout: 2))
+            app.otherElements["terminal.screen"]
+                .coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12))
+                .tap()
+        }
+    }
+
+
+    /// Keys that hold a modifier, and a character key, set in Settings and sent from the toolbar. An armed modifier
+    /// adds to a key's own.
+    func testLiveToolbarKeysWithModifiersAndCharactersSendTheirBytesWhenConfigured() throws {
+        let sessionName = try generatedLiveLatencySessionName("key-combos")
+        defer {
+            cleanupGeneratedLiveLatencySessionIfPossible(sessionName)
+        }
+
+        try launchLiveSSHAppIfConfigured(traceRuntime: true, sessionNameOverride: sessionName)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60)
+        XCTAssertTrue(app.buttons["terminal.toolbar-key.0"].waitForExistence(timeout: 5))
+
+        openHomeFromTerminal()
+        app.buttons["library.settings"].tap()
+        let toolbarKeys = app.buttons["settings.toolbar-keys"]
+        if !toolbarKeys.waitForExistence(timeout: 1) {
+            settingsForm.swipeUp()
+        }
+        toolbarKeys.tap()
+        chooseToolbarKey(slot: 0, "control+c", holding: "control")
+        chooseToolbarKey(slot: 1, "alt+shift+p", holding: "alt", capitals: true)
+        chooseToolbarKey(slot: 3, "alt+enter", holding: "alt")
+        chooseToolbarKey(slot: 4, "control+arrowUp", holding: "control")
+        chooseToolbarCharacter(slot: 2, "/")
+        app.navigationBars["Toolbar Keys"].buttons.firstMatch.tap()
+        app.navigationBars["Settings"].buttons.firstMatch.tap()
+        app.buttons["library.active-session.show"].firstMatch.tap()
+        waitForLiveTerminalReady(timeout: 10)
+
+        let keys = (0..<9).map { app.buttons["terminal.toolbar-key.\($0)"] }
+        XCTAssertTrue(keys[0].waitForExistence(timeout: 5))
+        XCTAssertEqual(keys.prefix(5).map { $0.label }, ["Control + c", "Alt + Shift + P", "/", "Alt + Enter", "Control + Up Arrow"])
+
+        expectLiveBytes("CTRL_C_KEY", "b\"\\x03\"", sessionName: sessionName) {
+            keys[0].tap()
+        }
+        expectLiveBytes("ALT_SHIFT_P_KEY", "b\"\\x1bP\"", sessionName: sessionName) {
+            keys[1].tap()
+        }
+        expectLiveBytes("SLASH_KEY", "b\"/\"", sessionName: sessionName) {
+            keys[2].tap()
+        }
+        swipeToolbarKeys(from: keys[1], toLeft: true)
+        XCTAssertTrue(waitUntilOnShownPage(keys[3]))
+        expectLiveBytes("ALT_ENTER_KEY", "b\"\\x1b\\r\"", sessionName: sessionName) {
+            keys[3].tap()
+        }
+        expectLiveBytes("CTRL_UP_KEY", "b\"\\x1b[1;5A\"", sessionName: sessionName) {
+            keys[4].tap()
+        }
+        // Page 3's Alt, armed, then the slash key from page 1: Alt adds to the character. Alt is armed once the reader
+        // runs, or it would apply to the reader's own command.
+        swipeToolbarKeys(from: keys[4], toLeft: true)
+        XCTAssertTrue(waitUntilOnShownPage(keys[6]))
+        expectLiveBytes("ARMED_ALT_SLASH", "b\"\\x1b/\"", sessionName: sessionName, seconds: 14) {
+            keys[7].tap()
+            swipeToolbarKeys(from: keys[7], toLeft: false)
+            XCTAssertTrue(waitUntilOnShownPage(keys[3]))
+            swipeToolbarKeys(from: keys[4], toLeft: false)
+            XCTAssertTrue(waitUntilOnShownPage(keys[0]))
+            keys[2].tap()
+        }
+    }
     func testLiveCustomizedToolbarKeysExecuteAndRetainSessionWhenConfigured() throws {
         let sessionName = try generatedLiveLatencySessionName("toolbar-keys")
         defer {
@@ -1229,15 +1970,10 @@ final class RemuxAppUITests: XCTestCase {
         XCTAssertTrue(toolbarKeys.waitForExistence(timeout: 2))
         toolbarKeys.tap()
 
-        let firstSetting = app.buttons["settings.toolbar-keys.slot.0"]
-        let secondSetting = app.buttons["settings.toolbar-keys.slot.1"]
-        let thirdSetting = app.buttons["settings.toolbar-keys.slot.2"]
-        firstSetting.tap()
-        selectToolbarKey("Escape")
-        secondSetting.tap()
-        selectToolbarKey("Control")
-        thirdSetting.tap()
-        selectToolbarKey("Up Arrow")
+        chooseToolbarKey(slot: 0, "escape")
+        chooseToolbarKey(slot: 1, "control")
+        chooseToolbarKey(slot: 2, "arrowUp")
+        closeToolbarKeyPanel()
 
         app.navigationBars["Toolbar Keys"].buttons.firstMatch.tap()
         app.navigationBars["Settings"].buttons.firstMatch.tap()
@@ -1302,9 +2038,10 @@ final class RemuxAppUITests: XCTestCase {
         // The command prints its own run count, so only the arrow-up re-run
         // prints RUN_2. No `clear` in between: it also erases the scrollback.
         sendTerminalCommand(
-            "remux_arrow_runs=$((remux_arrow_runs + 1)); echo REMUX_ARROW_UP_RUN_$remux_arrow_runs"
+            "remux_arrow_runs=$((remux_arrow_runs + 1)); echo REMUX_ARROW_UP_RUN_$remux_arrow_runs",
+            keepingInHistory: true
         )
-        sendTerminalCommand("true")
+        sendTerminalCommand("true", keepingInHistory: true)
         arrowUp.tap()
         arrowUp.tap()
         waitForLiveTerminalInputReady(timeout: 10)
@@ -1328,8 +2065,8 @@ final class RemuxAppUITests: XCTestCase {
             settingsForm.swipeUp()
         }
         changedToolbarKeys.tap()
-        app.buttons["settings.toolbar-keys.slot.1"].tap()
-        selectToolbarKey("Tab")
+        chooseToolbarKey(slot: 1, "tab")
+        closeToolbarKeyPanel()
         app.navigationBars["Toolbar Keys"].buttons.firstMatch.tap()
         app.navigationBars["Settings"].buttons.firstMatch.tap()
         app.buttons["library.active-session.show"].firstMatch.tap()
@@ -1373,9 +2110,9 @@ final class RemuxAppUITests: XCTestCase {
         XCTAssertTrue(app.otherElements["terminal.input.ready"].waitForExistence(timeout: 2))
     }
 
-    /// The SSH server is simulated: it signs in and reports that tmux isn't
-    /// installed, as the discovery script does on a host without tmux.
-    func testAddServerWhenTmuxIsMissing() {
+    /// The SSH server is simulated: it signs in and reports that neither tmux nor Herdr is installed, as
+    /// the discovery scripts do on a host without either.
+    func testAddServerWithNeitherBackendInstalled() {
         app.launchEnvironment["REMUX_UI_TEST_TMUX_MISSING"] = "1"
         launchSimulatorApp()
         openConnectionSetup()
@@ -1385,13 +2122,234 @@ final class RemuxAppUITests: XCTestCase {
 
         XCTAssertTrue(
             app.descendants(matching: .any)["library.server.detail"].waitForExistence(timeout: 5),
-            "A server without tmux should be added."
+            "A server without tmux or Herdr should be added."
         )
         XCTAssertFalse(app.alerts["Couldn’t Add Server"].exists)
         XCTAssertTrue(
-            tmuxMissingRow().waitForExistence(timeout: 5),
-            "The server page should say tmux is missing."
+            noBackendRow().waitForExistence(timeout: 5),
+            "The server page should say neither tmux nor Herdr is installed."
         )
+        XCTAssertEqual(noBackendRow().label, "Remux couldn't find tmux or Herdr on this server.")
+        XCTAssertFalse(app.buttons["library.server.new-session.empty"].exists)
+
+        app.buttons["library.server.set-paths"].tap()
+        XCTAssertTrue(app.textFields["connection.name"].waitForExistence(timeout: 5))
+        let executable = app.textFields["connection.tmux-executable"]
+        for _ in 0..<4 where !executable.isHittable {
+            app.swipeUp()
+        }
+        XCTAssertTrue(executable.isHittable, "Set Paths should lead to the paths.")
+        XCTAssertEqual(
+            app.staticTexts["connection.tmux-executable.note"].label,
+            "Remux couldn't find tmux on this server.",
+            "Each path should say the last check found nothing there."
+        )
+    }
+
+    /// Most servers have no Herdr. Where none of its sessions is saved, Edit Server keeps Advanced closed; the
+    /// path says Herdr wasn't found once Advanced is opened.
+    func testEditServerKeepsAdvancedClosedForAnUnusedMissingHerdr() {
+        app.launchEnvironment.merge(
+            [
+                "REMUX_UI_TESTING": "1",
+                "REMUX_DEBUG_SEED_CONNECTION": "1",
+                "REMUX_DEBUG_SERVER_HOST": "example.com",
+                "REMUX_DEBUG_SERVER_USERNAME": "tester",
+                "REMUX_DEBUG_SERVER_PASSWORD": "password",
+            ],
+            uniquingKeysWith: { _, new in new }
+        )
+        app.launch()
+        openFirstServerDetail()
+        XCTAssertTrue(
+            waitForElementToDisappear(
+                app.descendants(matching: .any)["library.server.available.loading"],
+                timeout: 5
+            )
+        )
+
+        let edit = app.buttons["library.server.edit"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 2))
+        edit.tap()
+        XCTAssertTrue(app.textFields["connection.name"].waitForExistence(timeout: 5))
+        let advanced = app.buttons["Advanced"]
+        for _ in 0..<6 where !(advanced.exists && advanced.isHittable) {
+            app.swipeUp()
+        }
+        XCTAssertTrue(advanced.isHittable)
+        XCTAssertFalse(app.textFields["connection.herdr-executable"].exists, "Advanced should start closed.")
+
+        advanced.tap()
+        let executable = app.textFields["connection.herdr-executable"]
+        for _ in 0..<4 where !(executable.exists && executable.isHittable) {
+            app.swipeUp()
+        }
+        XCTAssertTrue(executable.isHittable)
+        XCTAssertEqual(
+            app.staticTexts["connection.herdr-executable.note"].label,
+            "Remux couldn't find Herdr on this server."
+        )
+        // tmux is on Automatic and the simulated server has it: its path says where.
+        XCTAssertEqual(app.staticTexts["connection.tmux-executable.note"].label, "Using /usr/bin/tmux")
+    }
+
+    /// Opening a Herdr session on a server without Herdr shows Herdr's own panel, as tmux has one, and its Edit
+    /// Server leads to Herdr's path.
+    func testOpeningAHerdrSessionWithoutHerdrShowsHerdrUnavailable() {
+        app.launchEnvironment.merge(
+            [
+                "REMUX_UI_TESTING": "1",
+                "REMUX_DEBUG_SEED_CONNECTION": "1",
+                "REMUX_DEBUG_HERDR_SESSION": "default",
+                "REMUX_DEBUG_SERVER_HOST": "example.com",
+                "REMUX_DEBUG_SERVER_USERNAME": "tester",
+                "REMUX_DEBUG_SERVER_PASSWORD": "password",
+            ],
+            uniquingKeysWith: { _, new in new }
+        )
+        app.launch()
+
+        let session = app.descendants(matching: .any)
+            .matching(identifier: "library.session.resume")
+            .firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 5))
+        session.tap()
+        XCTAssertTrue(app.staticTexts["Herdr Unavailable"].waitForExistence(timeout: 10))
+        XCTAssertTrue(
+            app.staticTexts["Remux couldn't find Herdr on this server. Install it, or set its path in Edit Server."].exists
+        )
+        // The panel's identifier covers its buttons, so they're found by their titles.
+        XCTAssertTrue(app.buttons["Retry"].exists)
+
+        app.buttons["Edit Server"].tap()
+        XCTAssertTrue(app.textFields["connection.name"].waitForExistence(timeout: 5))
+        let executable = app.textFields["connection.herdr-executable"]
+        for _ in 0..<4 where !executable.isHittable {
+            app.swipeUp()
+        }
+        XCTAssertTrue(executable.isHittable, "Edit Server should open on Herdr's path.")
+    }
+
+    /// A saved Herdr session on a server without Herdr says so in place of when it was last opened, and
+    /// leads to Herdr's path. The server's tmux is fine, so nothing else on the page mentions Herdr.
+    func testASavedHerdrSessionSaysHerdrIsMissing() {
+        app.launchEnvironment.merge(
+            [
+                "REMUX_UI_TESTING": "1",
+                "REMUX_DEBUG_SEED_CONNECTION": "1",
+                "REMUX_DEBUG_HERDR_SESSION": "default",
+                "REMUX_DEBUG_SERVER_HOST": "example.com",
+                "REMUX_DEBUG_SERVER_USERNAME": "tester",
+                "REMUX_DEBUG_SERVER_PASSWORD": "password",
+            ],
+            uniquingKeysWith: { _, new in new }
+        )
+        app.launch()
+        openFirstServerDetail()
+
+        let session = app.descendants(matching: .any)
+            .matching(identifier: "library.session.resume")
+            .matching(NSPredicate(format: "label CONTAINS %@", "Herdr not found · Set path"))
+            .firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 5), "The saved Herdr session should say Herdr is missing.")
+        XCTAssertFalse(noBackendRow().exists)
+        XCTAssertFalse(app.descendants(matching: .any)["library.server.check-failed"].exists)
+
+        session.tap()
+        XCTAssertTrue(app.textFields["connection.name"].waitForExistence(timeout: 5))
+        let executable = app.textFields["connection.herdr-executable"]
+        for _ in 0..<4 where !executable.isHittable {
+            app.swipeUp()
+        }
+        XCTAssertTrue(executable.isHittable, "The session should lead to Herdr's path.")
+        XCTAssertEqual(
+            app.staticTexts["connection.herdr-executable.note"].label,
+            "Remux couldn't find Herdr on this server."
+        )
+    }
+
+    func testDeleteServerAsksFirst() {
+        app.launchEnvironment.merge(
+            [
+                "REMUX_UI_TESTING": "1",
+                "REMUX_DEBUG_SEED_CONNECTION": "1",
+                "REMUX_DEBUG_SERVER_HOST": "example.com",
+                "REMUX_DEBUG_SERVER_USERNAME": "tester",
+                "REMUX_DEBUG_SERVER_PASSWORD": "password",
+            ],
+            uniquingKeysWith: { _, new in new }
+        )
+        app.launch()
+
+        let server = app.descendants(matching: .any).matching(identifier: "library.server.row").firstMatch
+        XCTAssertTrue(server.waitForExistence(timeout: 5))
+        let alert = app.alerts.firstMatch
+
+        server.swipeLeft()
+        let delete = app.buttons["Delete"]
+        XCTAssertTrue(delete.waitForExistence(timeout: 2))
+        delete.tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 2), "Deleting a server should ask first.")
+        XCTAssertTrue(server.exists, "The server should stay until the deletion is confirmed.")
+
+        alert.buttons["Cancel"].tap()
+        XCTAssertTrue(waitForElementToDisappear(alert, timeout: 2))
+        XCTAssertTrue(server.exists, "Cancelling should keep the server.")
+
+        server.swipeLeft()
+        XCTAssertTrue(delete.waitForExistence(timeout: 2))
+        delete.tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 2))
+        alert.buttons["Delete"].tap()
+        XCTAssertTrue(
+            app.buttons["library.empty.add-server"].waitForExistence(timeout: 5),
+            "Confirming should delete the only server."
+        )
+    }
+
+    /// New Session offers tmux and Herdr. Herdr starts on its default name and checks names by Herdr's rule;
+    /// going back to tmux takes the default name out again.
+    func testNewSessionOffersHerdrWithItsDefaultName() {
+        app.launchEnvironment.merge(
+            [
+                "REMUX_UI_TESTING": "1",
+                "REMUX_DEBUG_SEED_CONNECTION": "1",
+                "REMUX_DEBUG_SERVER_HOST": "example.com",
+                "REMUX_DEBUG_SERVER_USERNAME": "tester",
+                "REMUX_DEBUG_SERVER_PASSWORD": "password",
+            ],
+            uniquingKeysWith: { _, new in new }
+        )
+        app.launch()
+        openFirstServerDetail()
+        let newSession = app.buttons["library.server.new-session.toolbar"]
+        XCTAssertTrue(newSession.waitForExistence(timeout: 5))
+        newSession.tap()
+
+        let name = app.textFields["connection.session"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        let kind = app.segmentedControls["connection.session.kind"]
+        XCTAssertTrue(kind.waitForExistence(timeout: 2))
+        kind.buttons["Herdr"].tap()
+        let filled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "default"), object: name)
+        XCTAssertEqual(XCTWaiter.wait(for: [filled], timeout: 2), .completed, "Herdr should start on its default name.")
+        // The simulated server has no Herdr.
+        let herdrMissing = app.staticTexts
+            .matching(NSPredicate(format: "label CONTAINS %@", "Remux couldn't find Herdr on this server."))
+            .firstMatch
+        XCTAssertTrue(herdrMissing.waitForExistence(timeout: 2), "New Session should say Herdr is missing.")
+
+        tapFormField(name)
+        name.typeText(" two")
+        XCTAssertTrue(
+            app.staticTexts["Use only letters, numbers, dots, underscores and hyphens."].waitForExistence(timeout: 2),
+            "A Herdr name with a space should show Herdr's rule."
+        )
+
+        kind.buttons["tmux"].tap()
+        XCTAssertFalse(app.staticTexts["Use only letters, numbers, dots, underscores and hyphens."].exists)
+        XCTAssertFalse(herdrMissing.exists)
+        XCTAssertEqual(name.value as? String, "default two")
     }
 
     func testEditServerChecksSessionsAgain() {
@@ -1408,7 +2366,7 @@ final class RemuxAppUITests: XCTestCase {
         )
         app.launch()
         openFirstServerDetail()
-        XCTAssertTrue(tmuxMissingRow().waitForExistence(timeout: 5))
+        XCTAssertTrue(noBackendRow().waitForExistence(timeout: 5))
 
         let edit = app.buttons["library.server.edit"]
         XCTAssertTrue(edit.waitForExistence(timeout: 2))
@@ -1418,8 +2376,21 @@ final class RemuxAppUITests: XCTestCase {
         for _ in 0..<4 where !executable.isHittable {
             app.swipeUp()
         }
+        XCTAssertTrue(
+            executable.isHittable,
+            "With tmux missing, Edit Server should open Advanced on the tmux path."
+        )
+        let note = app.staticTexts["connection.tmux-executable.note"]
+        XCTAssertEqual(note.label, "Remux couldn't find tmux on this server.")
         tapFormField(executable)
+        XCTAssertTrue(waitForSoftwareKeyboardOnScreen(timeout: 3))
+        XCTAssertTrue(waitForElementToSettle(executable))
+        XCTAssertTrue(executable.isHittable, "The focused path should sit above the keyboard.")
         typeTextAndConfirm("/usr/local/bin/tmux", into: executable)
+        XCTAssertTrue(
+            waitForElementToDisappear(note, timeout: 2),
+            "The check was of Automatic, not of the path typed, so its note goes."
+        )
         app.buttons["connection.save"].tap()
         XCTAssertTrue(
             waitForElementToDisappear(app.textFields["connection.name"], timeout: 5),
@@ -1434,19 +2405,13 @@ final class RemuxAppUITests: XCTestCase {
             "The server page should check its sessions again after the edit."
         )
         XCTAssertTrue(
-            tmuxMissingRow().waitForExistence(timeout: 2),
+            noBackendRow().waitForExistence(timeout: 2),
             "The edited path still finds no tmux."
         )
     }
 
-    private func tmuxMissingRow() -> XCUIElement {
-        app.descendants(matching: .any)
-            .matching(identifier: "library.server.available.failure")
-            .matching(NSPredicate(
-                format: "label CONTAINS %@",
-                "Install tmux on this server or update Executable Path."
-            ))
-            .firstMatch
+    private func noBackendRow() -> XCUIElement {
+        app.descendants(matching: .any)["library.server.no-backend"]
     }
 
     func testLiveSessionSwitcherDiscoversAndResumesSessionsWhenConfigured() throws {
@@ -1588,6 +2553,1906 @@ final class RemuxAppUITests: XCTestCase {
         app.buttons["terminal.sessions.close"].tap()
     }
 
+    /// A Herdr session opened from the library on a live server. On a phone the multi-pane tab opens zoomed
+    /// on its focused pane, and Panes lists all of its panes; turned off there, the tab's panes are on
+    /// screen, with the keyboard opening and closing over them, and the tab stays unzoomed over Home and
+    /// back. Skipped without REMUX_LIVE_HERDR_UI_CONFIG; its `paneCount` must give the tab's panes.
+    func testLiveHerdrSessionWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp()
+        let paneCount = try XCTUnwrap(configuration.paneCount, "The live Herdr configuration should give paneCount.")
+        guard paneCount > 1 else { return XCTFail("The session's tab needs more than one pane to open zoomed.") }
+
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        assertLiveTerminalScreenshotContainsRenderedContent()
+        captureLiveHerdrStep("1-session", in: configuration)
+
+        // Zoomed on open, as "Zoom multipane windows" is on by default on a phone, with every pane in the
+        // pane picker; turned off from Panes, the tab's panes are on screen for the rest of the test.
+        let zoom = openHerdrPanesZoomSwitch(paneCount: paneCount)
+        XCTAssertEqual(zoom.value as? String, "1", "The multi-pane tab should open zoomed.")
+        captureLiveHerdrStep("1a-panes-zoomed", in: configuration)
+        zoom.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
+        XCTAssertTrue(
+            waitForValue("0", of: zoom, timeout: 8),
+            "Zoom should turn off from Panes."
+        )
+        app.buttons["terminal.panes.close"].tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        captureLiveHerdrStep("1c-panes-unzoomed", in: configuration)
+
+        // A long-press selects the word under the finger and offers Copy, as on a tmux pane.
+        let terminal = app.otherElements["terminal.screen"].firstMatch
+        terminal.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.03)).press(forDuration: 0.70)
+        XCTAssertTrue(waitForCopyMenuItem(timeout: 5).exists, "A long-press on a Herdr pane should select a word.")
+        XCTAssertEqual(app.state, .runningForeground)
+        captureLiveHerdrStep("1b-selection", in: configuration)
+        terminal.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5)).tap()
+
+        // The keyboard comes up with the composer, as on a tmux screen.
+        let composerToggle = app.buttons["terminal.composer.toggle"]
+        XCTAssertTrue(composerToggle.waitForExistence(timeout: 5))
+        composerToggle.tap()
+        let composerField = app.textViews["terminal.composer.field"]
+        XCTAssertTrue(composerField.waitForExistence(timeout: 3))
+        composerField.tap()
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "herdr keyboard show", timeout: 8))
+        captureLiveHerdrStep("2-keyboard-open", in: configuration)
+        let handle = app.descendants(matching: .any)["terminal.composer.keyboard-dismiss"]
+        XCTAssertTrue(handle.waitForExistence(timeout: 3))
+        let dragStart = handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        dragStart.press(forDuration: 0.05, thenDragTo: dragStart.withOffset(CGVector(dx: 0, dy: 14)))
+        XCTAssertNotNil(waitForKeyboardPresence(false, label: "herdr keyboard hide", timeout: 8))
+        captureLiveHerdrStep("3-keyboard-closed", in: configuration)
+        composerToggle.tap()
+
+        openHomeFromTerminal()
+        captureLiveHerdrStep("4-home", in: configuration)
+
+        // The server page lists both backends' sessions once each backend has answered.
+        openFirstServerDetail()
+        let checking = app.descendants(matching: .any)["library.server.available.loading"]
+        XCTAssertTrue(checking.waitForNonExistence(timeout: 20), "Both backends should finish checking the server.")
+        // The fixture's tmux has no session of that name, so a tmux row named for it is Herdr's list under tmux.
+        let herdrNameAsTmux = app.descendants(matching: .any)
+            .matching(identifier: "library.server.available.session")
+            .matching(NSPredicate(format: "label BEGINSWITH %@", "\(configuration.sessionName), tmux"))
+            .firstMatch
+        XCTAssertFalse(herdrNameAsTmux.exists, "Herdr's sessions should be listed as Herdr's.")
+        captureLiveHerdrStep("4b-server-page", in: configuration)
+        app.navigationBars.buttons.firstMatch.tap()
+
+        let activeSession = app.descendants(matching: .any)["library.active-session.show"].firstMatch
+        XCTAssertTrue(activeSession.waitForExistence(timeout: 5))
+        activeSession.tap()
+        waitForLiveTerminalReady(timeout: 30, expectedHostKey: configuration.expectedHostKey)
+        assertLiveTerminalScreenshotContainsRenderedContent()
+        captureLiveHerdrStep("5-back", in: configuration)
+
+        // The tab the user unzoomed isn't zoomed again on the way back, and the pane picker maps every pane
+        // from Herdr's frame, however close Herdr's border settings put them.
+        XCTAssertEqual(
+            openHerdrPanesZoomSwitch(paneCount: paneCount).value as? String,
+            "0",
+            "The tab should stay unzoomed."
+        )
+        captureLiveHerdrStep("5a-pane-picker", in: configuration)
+        app.buttons["terminal.panes.close"].tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+
+        // A swipe down over the first pane scrolls its history back on Herdr. The harness reads
+        // Herdr's scroll position after the test, so the swipe's steps get time to go out first.
+        let firstPane = app.otherElements["terminal.screen"].firstMatch
+            .coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.3))
+        firstPane.press(forDuration: 0.05, thenDragTo: firstPane.withOffset(CGVector(dx: 0, dy: 240)))
+        _ = XCTWaiter.wait(for: [XCTestExpectation(description: "the swipe's wheel steps go out")], timeout: 2)
+        XCTAssertEqual(app.state, .runningForeground)
+        captureLiveHerdrStep("6-scrolled", in: configuration)
+    }
+
+    /// Uses an isolated Herdr fixture with ordinary shells, integration-reported agents and actual OSC
+    /// terminal titles. Tab labels stay independent of descriptions, which are shown without parsing.
+    func testLiveHerdrTabLabelsKeepSuppliedTitlesWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        app.buttons["terminal.windows"].firstMatch.tap()
+        XCTAssertTrue(app.otherElements["terminal.windows.sheet"].waitForExistence(timeout: 5))
+
+        func row(_ number: Int) -> XCUIElement {
+            app.buttons["terminal.window.tile.\(number)"].firstMatch
+        }
+        func description(_ number: Int) -> String {
+            row(number).value as? String ?? ""
+        }
+        for number in 1...6 {
+            XCTAssertTrue(row(number).waitForExistence(timeout: 5))
+        }
+        captureLiveHerdrStep("labels-initial", in: configuration)
+        XCTAssertTrue(row(1).label.components(separatedBy: ", ").contains("1"), "The unnamed tab lost Herdr's label.")
+        XCTAssertEqual(description(1), "api")
+        XCTAssertEqual(description(2), "codex-a | 01a18929-c0a9-7f41-9044-2b8f242ba070")
+        XCTAssertEqual(description(3), "Claude Code: Review")
+        XCTAssertTrue(row(4).label.components(separatedBy: ", ").contains("review"))
+        XCTAssertEqual(description(4), "", "The logo already identifies the agent; its name isn't a description.")
+        XCTAssertEqual(description(5), "Running tests")
+        XCTAssertEqual(description(6), "api")
+
+        // The fixture updates integration metadata along with OSC titles, publishing fresh snapshots.
+        // Updates while Tabs stays open must reach the same rows, including removal of a description.
+        _ = try performLiveHerdrStep("change-title", in: configuration)
+        let changed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            description(3) == "Claude Code: Updated while open"
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 10), .completed)
+        XCTAssertEqual(description(5), "Integration updated")
+        captureLiveHerdrStep("labels-updated", in: configuration)
+
+        _ = try performLiveHerdrStep("clear-description", in: configuration)
+        let cleared = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            row(2).exists && description(2).isEmpty
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [cleared], timeout: 10), .completed)
+        XCTAssertEqual(description(5), "Integration cleared test")
+        captureLiveHerdrStep("labels-cleared", in: configuration)
+    }
+
+    /// Tabs and workspaces of a live Herdr session whose workspace `remux` has a three-pane tab and a tab
+    /// `build`, beside workspaces `api` (a two-pane tab `server` and a tab `tests`), `web`, `notes` and
+    /// `infra`, with a session `locked` Herdr can't reach. The Tabs sheet lists the tabs of the workspace
+    /// on screen, and offers the three most recent workspaces as capsules and the rest behind More, with New
+    /// Workspace at the end of More's menu; picking one only changes the tiles, a tile goes there, and the
+    /// capsules follow recency. The Sessions sheet
+    /// lists the workspaces under the session with New Workspace, and lists `locked` as unavailable. New
+    /// Tab goes to its tab, and the Panes sheet's Split → goes to the pane it makes, zoomed by the setting.
+    func testLiveHerdrTabsAndWorkspacesWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp()
+        let tabs = app.buttons.matching(identifier: "terminal.windows").firstMatch
+        let panes = app.buttons.matching(identifier: "terminal.panes").firstMatch
+        let tabsSheet = elementWithIdentifier("terminal.windows.sheet")
+        func capsule(_ index: Int) -> XCUIElement { app.buttons["terminal.windows.group.\(index)"] }
+        let more = elementWithIdentifier("terminal.windows.group.more")
+        func tile(_ index: Int) -> XCUIElement { app.buttons["terminal.window.tile.\(index)"] }
+
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        XCTAssertTrue(waitForLabel(of: tabs, "Tab 1 of 2", timeout: 10))
+
+        tabs.tap()
+        XCTAssertTrue(tabsSheet.waitForExistence(timeout: 5))
+        XCTAssertEqual(capsule(1).label, "Workspace remux")
+        XCTAssertTrue(capsule(1).isSelected)
+        XCTAssertEqual([capsule(2).label, capsule(3).label], ["Workspace api", "Workspace web"])
+        XCTAssertTrue(tile(2).exists && !tile(3).exists, "The sheet should list remux's two tabs.")
+        XCTAssertEqual(tile(2).value as? String, "remux", "The build tab's row doesn't say its shell is in remux.")
+        captureLiveHerdrStep("w1-tabs-sheet", in: configuration)
+
+        capsule(2).tap()
+        XCTAssertTrue(waitForLabel(of: tile(1), "Tab 1 of 2, server, 2 panes", timeout: 5), "Picking api didn't list its tabs.")
+        XCTAssertTrue(tabsSheet.exists, "Picking a workspace closed the sheet.")
+        captureLiveHerdrStep("w2-other-workspace", in: configuration)
+
+        more.tap()
+        let infra = app.buttons["infra"]
+        XCTAssertTrue(infra.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["notes"].exists)
+        XCTAssertTrue(app.buttons["New Workspace"].exists, "More's menu doesn't offer New Workspace.")
+        XCTAssertEqual(
+            app.buttons.matching(NSPredicate(format: "label == %@", "New Workspace")).count, 1,
+            "New Workspace is offered twice."
+        )
+        captureLiveHerdrStep("w3-more-menu", in: configuration)
+        infra.tap()
+        XCTAssertTrue(waitForLabel(of: more, "Workspace infra, more workspaces", timeout: 5))
+        XCTAssertTrue(tile(1).exists && !tile(2).exists, "The sheet should list infra's one tab.")
+        captureLiveHerdrStep("w3b-more-picked", in: configuration)
+        more.tap()
+        XCTAssertTrue(infra.waitForExistence(timeout: 5))
+        XCTAssertTrue(infra.isSelected, "More didn't mark the workspace it shows.")
+        XCTAssertFalse(app.buttons["notes"].isSelected)
+        captureLiveHerdrStep("w3c-more-marks-shown", in: configuration)
+        infra.tap()
+        XCTAssertTrue(waitForLabel(of: more, "Workspace infra, more workspaces", timeout: 5))
+
+        capsule(2).tap()
+        XCTAssertTrue(waitForLabel(of: tile(1), "Tab 1 of 2, server, 2 panes", timeout: 5))
+        tile(1).tap()
+        XCTAssertTrue(tabsSheet.waitForNonExistence(timeout: 5), "The tile didn't close the sheet.")
+        XCTAssertTrue(waitForLabel(of: panes, "Panes, 2 panes", timeout: 10), "The tile didn't go to api's server tab.")
+        XCTAssertTrue(waitForLabel(of: tabs, "Tab 1 of 2", timeout: 10))
+        captureLiveHerdrStep("w4-moved-to-api", in: configuration)
+
+        // The setting zooms the two-pane tab reached, as a show does.
+        let zoom = openHerdrPanesZoomSwitch(paneCount: 2)
+        XCTAssertTrue(waitForValue("1", of: zoom, timeout: 8), "The tab reached wasn't zoomed.")
+        app.buttons["terminal.panes.close"].tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+
+        tabs.tap()
+        XCTAssertTrue(tabsSheet.waitForExistence(timeout: 5))
+        XCTAssertEqual([capsule(1).label, capsule(2).label], ["Workspace api", "Workspace remux"])
+        captureLiveHerdrStep("w5-recency", in: configuration)
+        app.buttons["terminal.windows.close"].tap()
+        XCTAssertTrue(tabsSheet.waitForNonExistence(timeout: 5))
+
+        let sessionsSheet = app.otherElements["terminal.sessions.sheet"]
+        openSessionSwitcherFromTerminal()
+        XCTAssertTrue(sessionsSheet.waitForExistence(timeout: 5))
+        let workspaceRows = app.descendants(matching: .any).matching(identifier: "terminal.sessions.herdr-workspace")
+        XCTAssertTrue(workspaceRows.firstMatch.waitForExistence(timeout: 5), "The session on screen didn't list its workspaces.")
+        let current = workspaceRows.matching(NSPredicate(format: "label == %@", "Workspace api, 2 tabs, current workspace"))
+        XCTAssertEqual(current.count, 1)
+        captureLiveHerdrStep("w6-sessions-sheet", in: configuration)
+        // The list makes only the rows it shows, so the workspaces are read as it scrolls.
+        let sessionList = app.descendants(matching: .any)["terminal.sessions.list"]
+        let newWorkspace = elementWithIdentifier("terminal.sessions.herdr-workspace.new")
+        var listed = Set(workspaceRows.allElementsBoundByIndex.map { $0.label })
+        for _ in 0..<4 where !newWorkspace.exists || !newWorkspace.isHittable {
+            sessionList.swipeUp()
+            listed.formUnion(workspaceRows.allElementsBoundByIndex.map { $0.label })
+        }
+        XCTAssertTrue(newWorkspace.isHittable, "The session on screen didn't offer New Workspace.")
+        XCTAssertEqual(listed, [
+            "Workspace remux, 2 tabs", "Workspace api, 2 tabs, current workspace", "Workspace web, 1 tab",
+            "Workspace notes, 1 tab", "Workspace infra, 1 tab",
+        ], "The session on screen didn't list its 5 workspaces.")
+        captureLiveHerdrStep("w6b-sessions-sheet-scrolled", in: configuration)
+
+        let web = workspaceRows.matching(NSPredicate(format: "label BEGINSWITH %@", "Workspace web,")).firstMatch
+        for _ in 0..<4 where !web.exists || !web.isHittable {
+            sessionList.swipeDown()
+        }
+        web.tap()
+        XCTAssertTrue(sessionsSheet.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(waitForLabel(of: tabs, "Tab 1 of 1", timeout: 10))
+        XCTAssertTrue(waitForLabel(of: panes, "Panes, 1 pane", timeout: 10), "The workspace row didn't go to web.")
+        captureLiveHerdrStep("w7-moved-to-web", in: configuration)
+
+        // Herdr lists a session it can't reach as unavailable, and it isn't offered.
+        openSessionSwitcherFromTerminal()
+        XCTAssertTrue(sessionsSheet.waitForExistence(timeout: 5))
+        let locked = app.descendants(matching: .any)
+            .matching(identifier: "terminal.sessions.available-session")
+            .matching(NSPredicate(format: "label BEGINSWITH %@", "locked, Herdr, Unavailable"))
+            .firstMatch
+        for _ in 0..<6 where !locked.exists || !locked.isHittable {
+            sessionList.swipeUp()
+        }
+        XCTAssertTrue(locked.waitForExistence(timeout: 20), "The session Herdr can't reach wasn't listed as unavailable.")
+        XCTAssertFalse(locked.isEnabled, "The unavailable session was offered.")
+        sessionList.swipeUp()
+        captureLiveHerdrStep("w8-unavailable-session", in: configuration)
+        for _ in 0..<6 where !newWorkspace.exists || !newWorkspace.isHittable {
+            sessionList.swipeDown()
+        }
+        XCTAssertTrue(newWorkspace.isHittable)
+        newWorkspace.tap()
+        XCTAssertTrue(sessionsSheet.waitForNonExistence(timeout: 5))
+        tabs.tap()
+        XCTAssertTrue(tabsSheet.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitForLabel(of: more, "More workspaces", timeout: 5))
+        XCTAssertFalse(["Workspace remux", "Workspace api", "Workspace web", "Workspace notes", "Workspace infra"]
+            .contains(capsule(1).label), "New Workspace didn't go to the new workspace: \(capsule(1).label)")
+        captureLiveHerdrStep("w9-new-workspace", in: configuration)
+
+        app.buttons["terminal.window.new"].tap()
+        XCTAssertTrue(tabsSheet.waitForNonExistence(timeout: 5), "New Tab didn't close the sheet.")
+        XCTAssertTrue(waitForLabel(of: tabs, "Tab 2 of 2", timeout: 10), "New Tab didn't go to the new tab.")
+        sendTerminalCommand("echo REMUX_NEW_TAB_TYPED")
+        XCTAssertEqual(app.state, .runningForeground)
+        captureLiveHerdrStep("w10-new-tab", in: configuration)
+
+        // Split → makes a pane beside the one on screen and goes to it; the setting zooms the new pane.
+        openPanesSheet()
+        tapPickerButton(identifier: "terminal.pane.split.right", fallbackLabel: "Split right")
+        XCTAssertTrue(waitForLabel(of: panes, "Panes, 2 panes", timeout: 10), "Split didn't make a pane.")
+        let splitZoom = openHerdrPanesZoomSwitch(paneCount: 2)
+        XCTAssertTrue(waitForValue("1", of: splitZoom, timeout: 8), "The pane the split made wasn't zoomed.")
+        captureLiveHerdrStep("w11-split", in: configuration)
+        app.buttons["terminal.panes.close"].tap()
+        sendTerminalCommand("echo REMUX_SPLIT_TYPED")
+        XCTAssertEqual(app.state, .runningForeground)
+    }
+
+    /// Rejections use the existing notice inside large Sessions, where the terminal's own notice is covered.
+    func testLiveHerdrWorkspaceFailuresStayVisibleInSessionsWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        openSessionSwitcherFromTerminal()
+        let sheet = elementWithIdentifier("terminal.sessions.sheet")
+        XCTAssertTrue(sheet.waitForExistence(timeout: 5))
+        sheet.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.02))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)))
+        XCTAssertGreaterThan(sheet.frame.height, app.frame.height * 0.75, "Sessions didn't reach its large detent.")
+        func row(_ name: String) -> XCUIElement {
+            app.buttons.matching(NSPredicate(
+                format: "identifier == %@ AND label CONTAINS %@", "terminal.sessions.herdr-workspace", "Workspace \(name),"
+            )).firstMatch
+        }
+        func checkFailure(_ message: String, shot: String) {
+            captureLiveHerdrStep(shot, in: configuration)
+            if let directory = configuration.captureDirectory {
+                try? app.debugDescription.write(
+                    toFile: URL(fileURLWithPath: directory).appendingPathComponent("\(shot).ax.txt").path,
+                    atomically: true,
+                    encoding: .utf8
+                )
+            }
+            let banner = elementWithIdentifier("terminal.sessions.failure")
+            XCTAssertTrue(banner.waitForExistence(timeout: 3), "Sessions did not show its command failure.")
+            XCTAssertEqual(banner.label, message)
+            let footer = app.buttons["terminal.sessions.new"].firstMatch
+            XCTAssertTrue(footer.isHittable)
+            XCTAssertGreaterThanOrEqual(banner.frame.minY, sheet.frame.minY)
+            XCTAssertLessThan(banner.frame.maxY, footer.frame.minY, "The failure covers the New Session action.")
+            captureLiveHerdrStep(shot, in: configuration)
+            XCTAssertTrue(banner.waitForNonExistence(timeout: 7), "Sessions did not observe the existing notice expire.")
+        }
+        XCTAssertTrue(row("archive").waitForExistence(timeout: 5))
+        row("archive").press(forDuration: 1)
+        tapPickerButton(identifier: "terminal.workspace.rename.w2", fallbackLabel: "Rename")
+        XCTAssertTrue(app.alerts["Rename Workspace"].waitForExistence(timeout: 5))
+        let removed = try performLiveHerdrStep("remove-rename-target", in: configuration)
+        XCTAssertTrue(removed.hasPrefix("OK"), removed)
+        app.alerts.firstMatch.buttons["Save"].firstMatch.tap()
+        checkFailure("Herdr: rename workspace failed", shot: "sessions-rename-failure")
+
+        XCTAssertTrue(row("last-pane").waitForExistence(timeout: 5))
+        row("last-pane").press(forDuration: 1)
+        tapPickerButton(identifier: "terminal.workspace.remove.w3", fallbackLabel: "Close")
+        let confirm = app.buttons["terminal.workspace.remove.confirm"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        let closed = try performLiveHerdrStep("remove-close-target", in: configuration)
+        XCTAssertTrue(closed.hasPrefix("OK"), closed)
+        confirm.tap()
+        checkFailure("Herdr: close workspace failed", shot: "sessions-close-failure")
+    }
+
+    /// A manual name equal to the automatic one still changes whether Clear Name is available.
+    func testLiveHerdrPaneRenameStateWithoutAVisibleNameChangeWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        app.buttons["terminal.panes"].firstMatch.tap()
+        XCTAssertTrue(waitForPanePickerTileCount(2, timeout: 5))
+        let pane = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label == %@", "terminal.pane.tile.", "api, terminal · 2"
+        )).firstMatch
+        XCTAssertTrue(pane.waitForExistence(timeout: 5))
+        let suffix = String(pane.identifier.dropFirst("terminal.pane.tile.".count))
+        let result = try performLiveHerdrStep("set-auto-name", in: configuration)
+        XCTAssertTrue(result.hasPrefix("OK"), result)
+        XCTAssertEqual(pane.label, "api, terminal · 2")
+        pane.press(forDuration: 1)
+        let clear = app.buttons["terminal.pane.clear-name.\(suffix)"].firstMatch
+        XCTAssertTrue(clear.waitForExistence(timeout: 5), "The manual-name state didn't reach the open map.")
+        captureLiveHerdrStep("same-visible-name-menu", in: configuration)
+        clear.tap()
+        let cleared = try performLiveHerdrStep("pane-cleared", in: configuration)
+        XCTAssertTrue(cleared.hasPrefix("OK"), cleared)
+        pane.press(forDuration: 1)
+        XCTAssertFalse(clear.exists, "Clear Name stayed after its manual name was cleared.")
+        captureLiveHerdrStep("same-visible-name-cleared-menu", in: configuration)
+    }
+
+    /// Native actions use Herdr's real rename and close contracts, while keeping the sheet on screen.
+    func testLiveHerdrRenameKeyboardMatrixWhenConfigured() throws {
+        app.launchEnvironment["REMUX_TRACE_COMPOSER_PERF"] = "1"
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        func record(_ name: String) {
+            let marker = app.otherElements["terminal.keyboard.continuity"]
+            print("RENAME_KEYBOARD \(name) keyboard=\(isSoftwareKeyboardOnScreen(app.keyboards.firstMatch)) state=\(marker.exists ? (marker.value ?? "missing") : "covered")")
+            captureLiveHerdrStep(name, in: configuration)
+        }
+        var workspaceName = "archive"
+        for kind in ["tabs", "panes", "sessions"] {
+            for shown in [false, true] {
+                for action in ["Cancel", "Save"] {
+                    let label = "\(kind)-\(shown ? "shown" : "hidden")-\(action.lowercased())"
+                    if isSoftwareKeyboardOnScreen(app.keyboards.firstMatch) != shown {
+                        app.buttons["terminal.keyboard"].tap()
+                    }
+                    XCTAssertNotNil(waitForKeyboardPresence(shown, label: label + " initial", timeout: 5))
+                    XCTAssertTrue(waitForTerminalFirstResponder(shown))
+                    record(label + "-1-before")
+                    if kind == "sessions" { openSessionSwitcherFromTerminal() }
+                    else { app.buttons[kind == "tabs" ? "terminal.windows" : "terminal.panes"].firstMatch.tap() }
+                    XCTAssertNotNil(waitForKeyboardPresence(false, label: label + " sheet", timeout: 5))
+                    record(label + "-2-sheet")
+                    if kind == "tabs" {
+                        app.buttons["terminal.window.tile.2"].firstMatch.press(forDuration: 1)
+                        tapPickerButton(identifier: "terminal.window.rename.2", fallbackLabel: "Rename")
+                    } else if kind == "panes" {
+                        let tile = try XCTUnwrap(panePickerTiles().first)
+                        let suffix = String(tile.identifier.dropFirst("terminal.pane.tile.".count))
+                        tile.press(forDuration: 1)
+                        tapPickerButton(identifier: "terminal.pane.rename.\(suffix)", fallbackLabel: "Rename")
+                    } else {
+                        app.buttons.matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "terminal.sessions.herdr-workspace", "Workspace \(workspaceName),")).firstMatch.press(forDuration: 1)
+                        tapPickerButton(identifier: "terminal.workspace.rename.w2", fallbackLabel: "Rename")
+                    }
+                    XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 5))
+                    XCTAssertNotNil(waitForKeyboardPresence(true, label: label + " alert", timeout: 5))
+                    record(label + "-3-alert")
+                    if app.otherElements["terminal.keyboard.continuity"].exists {
+                        XCTAssertTrue(waitForTerminalFirstResponder(false), "Native alert must own input: " + label)
+                    }
+                    if action == "Save" {
+                        let field = app.alerts.firstMatch.textFields.firstMatch
+                        field.tap()
+                        let count = (field.value as? String)?.count ?? 0
+                        if count > 0 { field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: count)) }
+                        let name = kind + (shown ? "-shown" : "-hidden")
+                        field.typeText(name)
+                        if kind == "sessions" { workspaceName = name }
+                        XCTAssertTrue(app.alerts.firstMatch.buttons[action].firstMatch.isEnabled)
+                    }
+                    app.alerts.firstMatch.buttons[action].firstMatch.tap()
+                    XCTAssertTrue(app.alerts.firstMatch.waitForNonExistence(timeout: 5))
+                    RunLoop.current.run(until: Date().addingTimeInterval(1))
+                    record(label + "-4-after-action")
+                    XCTAssertNotNil(waitForKeyboardPresence(false, label: label + " action while sheet stays", timeout: 5))
+                    if app.otherElements["terminal.keyboard.continuity"].exists {
+                        XCTAssertTrue(waitForTerminalFirstResponder(false))
+                    }
+                    let close = kind == "tabs" ? "terminal.windows.close" : kind == "panes" ? "terminal.panes.close" : "terminal.sessions.close"
+                    app.buttons[close].firstMatch.tap()
+                    RunLoop.current.run(until: Date().addingTimeInterval(1))
+                    record(label + "-5-after-dismiss")
+                    XCTAssertNotNil(waitForKeyboardPresence(shown, label: label + " restoration", timeout: 5))
+                    XCTAssertTrue(waitForTerminalFirstResponder(shown), "Terminal intent must survive Rename: " + label)
+                }
+            }
+        }
+        if !isSoftwareKeyboardOnScreen(app.keyboards.firstMatch) { app.buttons["terminal.keyboard"].tap() }
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "More control before Tabs"))
+        app.buttons["terminal.windows"].firstMatch.tap()
+        XCTAssertNotNil(waitForKeyboardPresence(false, label: "More control under Tabs"))
+        let more = app.buttons["terminal.windows.group.more"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        more.tap()
+        let newWorkspace = app.buttons["New Workspace"].firstMatch
+        XCTAssertTrue(newWorkspace.waitForExistence(timeout: 5))
+        XCTAssertNotNil(waitForKeyboardPresence(false, label: "More control menu"))
+        record("more-control-menu")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+        XCTAssertTrue(newWorkspace.waitForNonExistence(timeout: 5))
+        app.buttons["terminal.windows.close"].firstMatch.tap()
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "More control restoration"))
+        XCTAssertTrue(waitForTerminalFirstResponder(true))
+        record("more-control-restored")
+    }
+
+    func testLiveHerdrNativeRenameAndCloseWhenConfigured() throws {
+        app.launchEnvironment["REMUX_TRACE_COMPOSER_PERF"] = "1"
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        let tabs = app.buttons["terminal.windows"].firstMatch
+        let panes = app.buttons["terminal.panes"].firstMatch
+        let field = app.alerts.firstMatch.textFields.firstMatch
+        let save = app.alerts.firstMatch.buttons["Save"].firstMatch
+        func tab(_ index: Int) -> XCUIElement { app.buttons["terminal.window.tile.\(index)"].firstMatch }
+        func workspace(_ name: String) -> XCUIElement {
+            app.buttons.matching(NSPredicate(
+                format: "identifier == %@ AND label CONTAINS %@", "terminal.sessions.herdr-workspace", "Workspace \(name),"
+            )).firstMatch
+        }
+        func replaceName(_ name: String) {
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            field.tap()
+            let count = (field.value as? String)?.count ?? 0
+            if count > 0 { field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: count)) }
+            if !name.isEmpty { field.typeText(name) }
+        }
+        func saveName(_ name: String) {
+            replaceName(name)
+            XCTAssertTrue(save.isEnabled)
+            save.tap()
+            XCTAssertTrue(app.alerts.firstMatch.waitForNonExistence(timeout: 5))
+        }
+        func checkpoint(_ step: String) throws {
+            let result = try performLiveHerdrStep(step, in: configuration)
+            XCTAssertTrue(result.hasPrefix("OK"), result)
+            captureLiveHerdrStep(step, in: configuration)
+        }
+        func cancelDialog() {
+            let cancel = app.buttons["Cancel"].firstMatch
+            if cancel.exists {
+                cancel.tap()
+            } else {
+                // The native popover on iOS 27 dismisses with an outside tap.
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
+            }
+            XCTAssertTrue(app.buttons["Close Workspace"].firstMatch.waitForNonExistence(timeout: 5))
+        }
+        func openWorkspace(_ name: String) {
+            openSessionSwitcherFromTerminal()
+            let list = app.descendants(matching: .any)["terminal.sessions.list"].firstMatch
+            for _ in 0..<4 where !workspace(name).exists || !workspace(name).isHittable { list.swipeUp() }
+            XCTAssertTrue(workspace(name).waitForExistence(timeout: 5))
+            workspace(name).tap()
+            XCTAssertTrue(elementWithIdentifier("terminal.sessions.sheet").waitForNonExistence(timeout: 5))
+        }
+        func closePaneMenu(_ tile: XCUIElement) {
+            tile.press(forDuration: 1)
+            tapPickerButton(identifier: "terminal.pane.remove.\(tile.identifier.dropFirst("terminal.pane.tile.".count))", fallbackLabel: "Close")
+        }
+
+        if !isSoftwareKeyboardOnScreen(app.keyboards.firstMatch) { app.buttons["terminal.keyboard"].tap() }
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "native actions before Tabs", timeout: 5))
+        XCTAssertTrue(waitForTerminalFirstResponder(true))
+        captureLiveHerdrStep("keyboard-before-tabs", in: configuration)
+        tabs.tap()
+        XCTAssertNotNil(waitForKeyboardPresence(false, label: "native actions under Tabs", timeout: 5))
+        XCTAssertTrue(waitForTerminalFirstResponder(false))
+        XCTAssertTrue(tab(2).waitForExistence(timeout: 5))
+        tab(2).press(forDuration: 1)
+        captureLiveHerdrStep("tab-menu", in: configuration)
+        tapPickerButton(identifier: "terminal.window.rename.2", fallbackLabel: "Rename")
+        XCTAssertTrue(app.alerts["Rename Tab"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        captureLiveHerdrStep("tab-rename-alert", in: configuration)
+        replaceName("")
+        XCTAssertFalse(save.isEnabled, "A tab cannot have an empty name.")
+        captureLiveHerdrStep("tab-rename-empty", in: configuration)
+        saveName("build")
+        try checkpoint("tab-renamed")
+        XCTAssertTrue(tab(2).label.contains("build"))
+
+        tab(2).swipeLeft()
+        captureLiveHerdrStep("tab-swipe", in: configuration)
+        tapPickerButton(identifier: "terminal.window.rename.2", fallbackLabel: "Rename")
+        saveName("tests")
+        try checkpoint("tab-renamed-by-swipe")
+        tab(2).swipeLeft()
+        tapPickerButton(identifier: "terminal.window.remove.2", fallbackLabel: "Close")
+        XCTAssertTrue(tab(2).waitForNonExistence(timeout: 10))
+        try checkpoint("tab-closed")
+        app.buttons["terminal.windows.close"].tap()
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "native actions after Tabs", timeout: 5))
+
+        panes.tap()
+        XCTAssertTrue(waitForPanePickerTileCount(2, timeout: 5))
+        let unnamed = try XCTUnwrap(panePickerTiles().first { $0.label == "api, terminal · 2" })
+        let paneSuffix = String(unnamed.identifier.dropFirst("terminal.pane.tile.".count))
+        unnamed.press(forDuration: 1)
+        XCTAssertFalse(app.buttons["terminal.pane.clear-name.\(paneSuffix)"].exists)
+        captureLiveHerdrStep("pane-menu", in: configuration)
+        tapPickerButton(identifier: "terminal.pane.rename.\(paneSuffix)", fallbackLabel: "Rename")
+        saveName("logs")
+        let renamedPane = app.buttons["terminal.pane.tile.\(paneSuffix)"].firstMatch
+        XCTAssertTrue(waitForLabel(of: renamedPane, "api, logs · 2", timeout: 5))
+        try checkpoint("pane-renamed")
+        renamedPane.press(forDuration: 1)
+        XCTAssertTrue(app.buttons["terminal.pane.clear-name.\(paneSuffix)"].waitForExistence(timeout: 5))
+        captureLiveHerdrStep("pane-named-menu", in: configuration)
+        tapPickerButton(identifier: "terminal.pane.clear-name.\(paneSuffix)", fallbackLabel: "Clear Name")
+        XCTAssertTrue(waitForLabel(of: renamedPane, "api, terminal · 2", timeout: 5))
+        try checkpoint("pane-cleared")
+        renamedPane.press(forDuration: 1)
+        tapPickerButton(identifier: "terminal.pane.rename.\(paneSuffix)", fallbackLabel: "Rename")
+        saveName("logs")
+        renamedPane.press(forDuration: 1)
+        tapPickerButton(identifier: "terminal.pane.rename.\(paneSuffix)", fallbackLabel: "Rename")
+        saveName("")
+        XCTAssertTrue(waitForLabel(of: renamedPane, "api, terminal · 2", timeout: 5))
+        try checkpoint("pane-empty-name")
+        closePaneMenu(renamedPane)
+        XCTAssertTrue(waitForPanePickerTileCount(1, timeout: 10))
+        try checkpoint("pane-closed")
+        app.buttons["terminal.panes.close"].tap()
+
+        openSessionSwitcherFromTerminal()
+        XCTAssertTrue(workspace("archive").waitForExistence(timeout: 5))
+        workspace("archive").press(forDuration: 1)
+        captureLiveHerdrStep("workspace-menu", in: configuration)
+        tapPickerButton(identifier: "terminal.workspace.rename.w2", fallbackLabel: "Rename")
+        XCTAssertTrue(app.alerts["Rename Workspace"].waitForExistence(timeout: 5))
+        replaceName("  ")
+        XCTAssertFalse(save.isEnabled, "A workspace cannot have a blank name.")
+        saveName("docs")
+        XCTAssertTrue(workspace("docs").waitForExistence(timeout: 5))
+        try checkpoint("workspace-renamed")
+        workspace("docs").swipeLeft()
+        captureLiveHerdrStep("workspace-swipe", in: configuration)
+        tapPickerButton(identifier: "terminal.workspace.remove.w2", fallbackLabel: "Close")
+        XCTAssertTrue(app.buttons["terminal.workspace.remove.confirm"].waitForExistence(timeout: 5))
+        captureLiveHerdrStep("workspace-close-question", in: configuration)
+        cancelDialog()
+        try checkpoint("workspace-close-cancelled")
+        workspace("docs").press(forDuration: 1)
+        tapPickerButton(identifier: "terminal.workspace.remove.w2", fallbackLabel: "Close")
+        app.buttons["terminal.workspace.remove.confirm"].firstMatch.tap()
+        XCTAssertTrue(workspace("docs").waitForNonExistence(timeout: 10))
+        try checkpoint("workspace-closed")
+        app.buttons["terminal.sessions.close"].tap()
+
+        openWorkspace("last-tab")
+        tabs.tap()
+        tab(1).press(forDuration: 1)
+        tapPickerButton(identifier: "terminal.window.remove.1", fallbackLabel: "Close")
+        XCTAssertTrue(app.buttons["terminal.window.remove.confirm.1"].waitForExistence(timeout: 5))
+        captureLiveHerdrStep("last-tab-question", in: configuration)
+        cancelDialog()
+        try checkpoint("last-tab-cancelled")
+        tab(1).press(forDuration: 1)
+        tapPickerButton(identifier: "terminal.window.remove.1", fallbackLabel: "Close")
+        app.buttons["terminal.window.remove.confirm.1"].firstMatch.tap()
+        try checkpoint("last-tab-closed")
+        dismissTopSheetIfPresent()
+
+        openWorkspace("last-pane")
+        panes.tap()
+        XCTAssertTrue(waitForPanePickerTileCount(1, timeout: 5))
+        closePaneMenu(panePickerTiles()[0])
+        XCTAssertTrue(app.buttons["terminal.pane.remove.confirm"].waitForExistence(timeout: 5))
+        captureLiveHerdrStep("last-pane-question", in: configuration)
+        cancelDialog()
+        try checkpoint("last-pane-cancelled")
+        closePaneMenu(panePickerTiles()[0])
+        app.buttons["terminal.pane.remove.confirm"].firstMatch.tap()
+        try checkpoint("last-pane-closed")
+    }
+
+    /// Closing tabs from the Tabs sheet asks where Herdr's client asks, on the tabs test's server with a
+    /// worktree group added: the repository `shop`'s root checkout and its linked worktree `shop-feature`. A
+    /// tab beside another closes at once; a workspace's only tab asks about the workspace's close first; and
+    /// the only tab of the group's root, whose close Herdr's server asks to confirm, asks about the group's
+    /// close in the same dialog.
+    func testLiveHerdrClosesWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp()
+        let tabs = app.buttons.matching(identifier: "terminal.windows").firstMatch
+        let tabsSheet = elementWithIdentifier("terminal.windows.sheet")
+        func capsule(_ index: Int) -> XCUIElement { app.buttons["terminal.windows.group.\(index)"] }
+        let more = elementWithIdentifier("terminal.windows.group.more")
+        func tile(_ index: Int) -> XCUIElement { app.buttons["terminal.window.tile.\(index)"] }
+        func remove(tile index: Int) {
+            XCTAssertTrue(tile(index).waitForExistence(timeout: 5), "Missing tab tile \(index)")
+            tile(index).press(forDuration: 1.0)
+            tapPickerButton(identifier: "terminal.window.remove.\(index)", fallbackLabel: "Close")
+        }
+
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        XCTAssertTrue(waitForLabel(of: tabs, "Tab 1 of 2", timeout: 10))
+        tabs.tap()
+        XCTAssertTrue(tabsSheet.waitForExistence(timeout: 5))
+
+        remove(tile: 2)
+        XCTAssertTrue(tile(2).waitForNonExistence(timeout: 10), "remux's second tab didn't close.")
+        XCTAssertFalse(app.buttons["terminal.window.remove.confirm.2"].exists, "A tab beside another asked first.")
+        XCTAssertTrue(waitForLabel(of: tabs, "Tab 1 of 1", timeout: 10))
+
+        // The row beside the tab on screen takes the touches on its own right edge and its own Close.
+        func openTabs() {
+            tabs.tap()
+            XCTAssertTrue(tabsSheet.waitForExistence(timeout: 5))
+        }
+        app.buttons["terminal.window.new"].tap()
+        XCTAssertTrue(tabsSheet.waitForNonExistence(timeout: 5), "New Tab didn't close the sheet.")
+        XCTAssertTrue(waitForLabel(of: tabs, "Tab 2 of 2", timeout: 10), "New Tab didn't go to the new tab.")
+        openTabs()
+        tile(1).coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        XCTAssertTrue(tabsSheet.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(waitForLabel(of: tabs, "Tab 1 of 2", timeout: 10), "A tap on tab 1's right edge didn't go to tab 1.")
+        tabs.tap()
+        XCTAssertTrue(tabsSheet.waitForExistence(timeout: 5))
+        tile(2).tap()
+        XCTAssertTrue(waitForLabel(of: tabs, "Tab 2 of 2", timeout: 10))
+        openTabs()
+        // The tiles are numbered by position, so the tab left is told by its panes: remux's three-pane tab
+        // and the new tab's one.
+        func panes(ofTile index: Int) -> String? {
+            tile(index).label.components(separatedBy: ", ").first { $0.hasSuffix(" pane") || $0.hasSuffix(" panes") }
+        }
+        let newTabPanes = panes(ofTile: 2)
+        XCTAssertNotEqual(panes(ofTile: 1), newTabPanes, "Tabs 1 and 2 can't be told apart.")
+        remove(tile: 1)
+        XCTAssertTrue(tile(2).waitForNonExistence(timeout: 10), "Tab 1's Close didn't close a tab.")
+        XCTAssertTrue(tabsSheet.exists, "Tab 1's Close closed the sheet.")
+        XCTAssertTrue(waitForLabel(of: tabs, "Tab 1 of 1", timeout: 10))
+        XCTAssertEqual(panes(ofTile: 1), newTabPanes, "Tab 1's Close closed tab 2.")
+        captureLiveHerdrStep("d0-remove-beside-tab-on-screen", in: configuration)
+
+        XCTAssertEqual(capsule(3).label, "Workspace web")
+        capsule(3).tap()
+        XCTAssertTrue(capsule(3).isSelected)
+        remove(tile: 1)
+        // The action sheet nests each button in another with its identifier.
+        let closeWorkspace = app.buttons.matching(identifier: "terminal.window.remove.confirm.1").firstMatch
+        XCTAssertTrue(closeWorkspace.waitForExistence(timeout: 5), "web's only tab didn't ask first.")
+        XCTAssertEqual(closeWorkspace.label, "Close Workspace")
+        XCTAssertTrue(app.staticTexts["Close Workspace?"].exists)
+        XCTAssertTrue(app.staticTexts["“web” and its 1 tab and 1 pane will close."].exists)
+        captureLiveHerdrStep("d1-close-workspace", in: configuration)
+        closeWorkspace.tap()
+        XCTAssertTrue(waitForLabel(of: capsule(3), "Workspace notes", timeout: 10), "web didn't close.")
+        XCTAssertTrue(capsule(1).isSelected, "The sheet didn't go back to the workspace on screen.")
+
+        more.tap()
+        let shop = app.buttons["shop"]
+        XCTAssertTrue(shop.waitForExistence(timeout: 5), "The worktree group's root isn't listed.")
+        XCTAssertTrue(app.buttons["shop-feature"].exists, "The linked worktree isn't listed.")
+        shop.tap()
+        XCTAssertTrue(waitForLabel(of: more, "Workspace shop, more workspaces", timeout: 5))
+        remove(tile: 1)
+        let closeGroup = app.buttons.matching(identifier: "terminal.close.asked.confirm").firstMatch
+        XCTAssertTrue(closeGroup.waitForExistence(timeout: 10), "Herdr's question about the group didn't reach the user.")
+        XCTAssertEqual(closeGroup.label, "Close Worktree Group")
+        XCTAssertTrue(app.staticTexts["Close Worktree Group?"].exists)
+        XCTAssertTrue(app.staticTexts["“shop” and its 1 other workspace will close, with 2 tabs and 2 panes."].exists)
+        captureLiveHerdrStep("d2-close-worktree-group", in: configuration)
+        closeGroup.tap()
+        XCTAssertTrue(waitForLabel(of: more, "More workspaces", timeout: 10), "The sheet didn't leave the closed group.")
+        more.tap()
+        let infra = app.buttons["infra"]
+        XCTAssertTrue(infra.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["shop"].exists || app.buttons["shop-feature"].exists, "The group didn't close.")
+        captureLiveHerdrStep("d3-group-closed", in: configuration)
+        infra.tap()
+    }
+
+    /// Disconnecting a Herdr session from its row in the Sessions sheet while the row lists the session's
+    /// workspaces takes all of those rows away at once. The app stays up, and with no other session open it
+    /// shows Home, which offers the session again.
+    func testLiveHerdrDisconnectFromSessionsWithWorkspacesShownWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp()
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+
+        openSessionSwitcherFromTerminal()
+        let sessionsSheet = app.otherElements["terminal.sessions.sheet"]
+        XCTAssertTrue(sessionsSheet.waitForExistence(timeout: 5))
+        let activeRow = app.descendants(matching: .any)
+            .matching(identifier: "terminal.sessions.active-session").firstMatch
+        XCTAssertTrue(activeRow.waitForExistence(timeout: 5))
+        XCTAssertTrue(
+            app.descendants(matching: .any)
+                .matching(identifier: "terminal.sessions.herdr-workspace").firstMatch.waitForExistence(timeout: 10),
+            "The session's row didn't list its workspaces."
+        )
+
+        activeRow.swipeLeft()
+        let disconnect = app.buttons["terminal.sessions.disconnect"]
+        XCTAssertTrue(disconnect.waitForExistence(timeout: 5))
+        captureLiveHerdrStep("disconnect-offered", in: configuration)
+        disconnect.tap()
+
+        XCTAssertTrue(sessionsSheet.waitForNonExistence(timeout: 10), "Sessions stayed open with no session left.")
+        XCTAssertTrue(
+            app.descendants(matching: .any)["library.list"].waitForExistence(timeout: 10),
+            "Home didn't show after the only session was disconnected."
+        )
+        XCTAssertEqual(app.state, .runningForeground, "The app stopped when the session was disconnected.")
+        XCTAssertFalse(app.buttons["library.active-session.show"].exists, "Home still lists the session as open.")
+        captureLiveHerdrStep("disconnected-home", in: configuration)
+    }
+
+    /// The session `locked` that Herdr can't reach, on the tabs test's server, saved as the server's latest
+    /// session: the server row's Resume Latest is disabled, as the session's own row is, and doesn't open it,
+    /// and its swipe actions leave out Resume.
+    func testLiveHerdrUnreachableLatestSessionIsNotResumedFromItsServerWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp(sessionName: "locked")
+        let server = app.descendants(matching: .any).matching(identifier: "library.server.row").firstMatch
+        let terminal = app.otherElements["terminal.screen"]
+
+        // The server's sessions are listed once its host key is trusted.
+        openFirstServerDetail()
+        let hostKey = app.buttons["library.server.host-key"]
+        XCTAssertTrue(hostKey.waitForExistence(timeout: 20), "The server page didn't ask to verify the server.")
+        hostKey.tap()
+        let trust = app.alerts.firstMatch
+        XCTAssertTrue(trust.waitForExistence(timeout: 5))
+        let fingerprint = try XCTUnwrap(configuration.expectedHostKey.split(separator: " ").last.map(String.init))
+        guard trust.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", fingerprint)).firstMatch.exists else {
+            XCTFail("Refusing to trust a host key other than the fixture's.")
+            return
+        }
+        trust.buttons["Trust Server"].tap()
+        let locked = app.descendants(matching: .any)
+            .matching(identifier: "library.session.resume")
+            .matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "locked", "Unavailable"))
+            .firstMatch
+        XCTAssertTrue(locked.waitForExistence(timeout: 20), "The saved session Herdr can't reach wasn't shown unavailable.")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(server.waitForExistence(timeout: 5))
+
+        server.press(forDuration: 1.2)
+        let resumeLatest = app.buttons["Resume Latest"]
+        XCTAssertTrue(resumeLatest.waitForExistence(timeout: 5), "The server row's menu didn't open.")
+        XCTAssertFalse(resumeLatest.isEnabled, "Resume Latest offered the session Herdr can't reach.")
+        captureLiveHerdrStep("u1-resume-latest-disabled", in: configuration)
+        resumeLatest.tap()
+        XCTAssertFalse(terminal.waitForExistence(timeout: 3), "Resume Latest opened the session Herdr can't reach.")
+        if resumeLatest.exists {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85)).tap()
+            XCTAssertTrue(resumeLatest.waitForNonExistence(timeout: 5))
+        }
+
+        server.swipeLeft()
+        XCTAssertTrue(app.buttons["Delete"].waitForExistence(timeout: 5), "The server row's swipe actions didn't open.")
+        XCTAssertFalse(app.buttons["Resume"].exists, "The Resume swipe offered the session Herdr can't reach.")
+        captureLiveHerdrStep("u2-resume-swipe-not-offered", in: configuration)
+    }
+
+    /// Copy on a Herdr pane is Herdr's text of the selection: an OSC 8 link the pane wraps onto two rows
+    /// pastes as the whole link on one line, as does a plain-text one once Herdr has found the rest of it,
+    /// and a word pastes as itself. A selection made over the history moves with its line when a swipe
+    /// scrolls Herdr's history.
+    func testLiveHerdrSelectionCopyWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp()
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        let terminal = app.otherElements["terminal.screen"].firstMatch
+        XCTAssertTrue(terminal.waitForExistence(timeout: 10))
+        // A row and a half down, a press lands on the text's first or second row, whether or not Herdr
+        // draws a border above the pane.
+        let topRows = terminal.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 20, dy: 26))
+
+        let token = UUID().uuidString.prefix(8).lowercased()
+        let url = "https://example.com/\(token)/" + String(repeating: "p", count: 60)
+        UIPasteboard.general.string = "REMUX_HERDR_LINK_COPY_SENTINEL"
+        sendTerminalCommand(#"clear; printf '\033]8;;"# + url + #"\033\\"# + url + #"\033]8;;\033\\\n'"#)
+        hideKeyboardIfPresent()
+        guard waitForStableLiveTerminalScreenshot(attachmentName: "herdr-wrapped-link-ready") != nil else { return }
+        topRows.press(forDuration: 0.70)
+        let linkCopy = waitForCopyMenuItem(timeout: 5)
+        captureLiveHerdrStep("c1-wrapped-link-selected", in: configuration)
+        linkCopy.tap()
+        XCTAssertEqual(pasteIntoEmptyComposer(), url, "A link the pane wraps should copy whole, on one line.")
+        captureLiveHerdrStep("c2-link-pasted", in: configuration)
+        clearAndCloseComposer()
+
+        let plainURL = "https://example.org/\(token)/" + String(repeating: "q", count: 60)
+        UIPasteboard.general.string = "REMUX_HERDR_PLAIN_LINK_COPY_SENTINEL"
+        sendTerminalCommand("clear; printf '%s\\n' \(plainURL)")
+        hideKeyboardIfPresent()
+        guard waitForStableLiveTerminalScreenshot(attachmentName: "herdr-plain-link-ready") != nil else { return }
+        topRows.press(forDuration: 0.70)
+        let plainCopy = waitForCopyMenuItem(timeout: 5)
+        captureLiveHerdrStep("c2b-plain-link-grown", in: configuration)
+        plainCopy.tap()
+        XCTAssertEqual(
+            pasteIntoEmptyComposer(),
+            plainURL,
+            "A plain-text link the pane wraps should grow to the whole link and copy on one line."
+        )
+        clearAndCloseComposer()
+
+        let word = "herdrword-\(token)"
+        UIPasteboard.general.string = "REMUX_HERDR_WORD_COPY_SENTINEL"
+        sendTerminalCommand("clear; printf '%s\\n%s\\n' \(word) \(word)")
+        hideKeyboardIfPresent()
+        guard waitForStableLiveTerminalScreenshot(attachmentName: "herdr-word-ready") != nil else { return }
+        topRows.press(forDuration: 0.70)
+        waitForCopyMenuItem(timeout: 5).tap()
+        XCTAssertEqual(pasteIntoEmptyComposer(), word, "A word should copy as itself.")
+        clearAndCloseComposer()
+
+        sendTerminalCommand("clear; seq -f 'scrolled line %g' 1 120")
+        hideKeyboardIfPresent()
+        guard waitForStableLiveTerminalScreenshot(attachmentName: "herdr-history-ready") != nil else { return }
+        topRows.press(forDuration: 0.70)
+        XCTAssertTrue(waitForCopyMenuItem(timeout: 5).exists)
+        captureLiveHerdrStep("c3-history-word-selected", in: configuration)
+        let swipe = terminal.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        swipe.press(forDuration: 0.05, thenDragTo: swipe.withOffset(CGVector(dx: 0, dy: 70)))
+        _ = XCTWaiter.wait(for: [XCTestExpectation(description: "Herdr scrolls and the highlight follows")], timeout: 2)
+        captureLiveHerdrStep("c4-selection-followed-scroll", in: configuration)
+        XCTAssertEqual(app.state, .runningForeground)
+    }
+
+    /// A program's OSC 52 copy in a Herdr pane lands on the clipboard, and the screen says so.
+    func testLiveHerdrProgramCopyWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp()
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+
+        let copied = "herdr-copy-\(UUID().uuidString.prefix(8).lowercased())"
+        sendTerminalCommand(#"clear; printf '\033]52;c;%s\a' "$(printf %s "# + copied + #" | base64)""#)
+        let notice = app.descendants(matching: .any)["terminal.notice"].firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 10), "A program's copy should say so.")
+        XCTAssertEqual(notice.label, "Copied to clipboard")
+        captureLiveHerdrStep("d1-copied", in: configuration)
+        hideKeyboardIfPresent()
+        XCTAssertEqual(pasteIntoEmptyComposer(), copied, "A program's copy should be on the clipboard.")
+        captureLiveHerdrStep("d2-copy-pasted", in: configuration)
+        clearAndCloseComposer()
+    }
+
+    /// A tap on a Herdr pane that isn't focused, whose program reads the mouse, focuses the pane and is a
+    /// click where the finger is. The session's tab has two panes, and the right one, not focused, runs
+    /// `cat -v` with SGR mouse reports on, which shows the reports it reads; the harness reads its text and
+    /// the focus after the test.
+    func testLiveHerdrMouseClickWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp()
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+
+        // A phone opens a multi-pane tab zoomed; turned off from Panes, both panes are on screen.
+        let zoom = openHerdrPanesZoomSwitch(paneCount: 2)
+        zoom.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
+        XCTAssertTrue(waitForValue("0", of: zoom, timeout: 8), "Zoom should turn off from Panes.")
+        app.buttons["terminal.panes.close"].tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        captureLiveHerdrStep("d3-two-panes", in: configuration)
+
+        let terminal = app.otherElements["terminal.screen"].firstMatch
+        terminal.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.3)).tap()
+        _ = XCTWaiter.wait(for: [XCTestExpectation(description: "the click shows")], timeout: 1.5)
+        captureLiveHerdrStep("d3-click", in: configuration)
+        XCTAssertEqual(app.state, .runningForeground)
+    }
+
+    /// Opens Panes over a Herdr session whose tab has `paneCount` panes, checks that the pane picker maps
+    /// every one, also while the tab is zoomed, and returns its Zoom switch.
+    private func openHerdrPanesZoomSwitch(paneCount: Int) -> XCUIElement {
+        openPanesSheet()
+        XCTAssertTrue(
+            waitForPanePickerTileCount(paneCount, timeout: 10),
+            "The pane picker should map every pane of the tab, also while it is zoomed."
+        )
+        let zoom = app.switches["terminal.pane.zoom"]
+        XCTAssertTrue(zoom.waitForExistence(timeout: 8))
+        return zoom
+    }
+
+    private func waitForValue(_ value: String, of element: XCUIElement, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if element.value as? String == value { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        return false
+    }
+
+    /// The keyboard and what covers the terminal, on a live Herdr session whose tab 1 and tab 3 run Claude Code
+    /// and whose workspaces overflow the Tabs sheet's capsules. The harness answers `reset` (tab 1 on screen,
+    /// its agents idle) and `prompt-1` and `prompt-3` (a one-line prompt to that tab's Claude Code, which a
+    /// banner reports done). With the keyboard up, Tabs covers the terminal, which gives up the keyboard: More's
+    /// menu opens over the sheet with no keyboard and answers, and closing Tabs brings the keyboard back.
+    func testLiveHerdrMenuOverTabsLeavesTheKeyboardDownWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        let keyboardButton = app.buttons["terminal.keyboard"].firstMatch
+        let close = app.buttons["terminal.windows.close"].firstMatch
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        _ = try performLiveHerdrStep("reset", in: configuration)
+        keyboardButton.tap()
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "keyboard before Tabs"))
+
+        app.buttons["terminal.windows"].firstMatch.tap()
+        let more = app.buttons["terminal.windows.group.more"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 10), "Tabs has no More.")
+        XCTAssertNotNil(waitForKeyboardPresence(false, label: "Tabs over the terminal"))
+        more.tap()
+        let newWorkspace = app.buttons["New Workspace"].firstMatch
+        XCTAssertTrue(newWorkspace.waitForExistence(timeout: 5), "More's menu didn't open.")
+        XCTAssertFalse(app.keyboards.firstMatch.exists, "The keyboard came up over the Tabs sheet.")
+        captureLiveHerdrStep("k1-more-over-tabs", in: configuration)
+
+        // A tap away from the menu puts it away and leaves Tabs open.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+        XCTAssertTrue(newWorkspace.waitForNonExistence(timeout: 5), "More's menu didn't go.")
+        XCTAssertTrue(close.isHittable, "Tabs closed with the menu.")
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "keyboard after Tabs"))
+        XCTAssertEqual(keyboardButton.label, "Hide keyboard controls")
+    }
+
+    /// With the keyboard up, Home, then a banner for the agent in tab 3: the tap opens its tab with the keyboard
+    /// up, and the keyboard button, which says so, puts it away with one tap.
+    func testLiveHerdrBannerFromHomeBringsTheKeyboardBackWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        let keyboardButton = app.buttons["terminal.keyboard"].firstMatch
+        let banner = app.descendants(matching: .any)["herdr.notification.banner"].firstMatch
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        _ = try performLiveHerdrStep("reset", in: configuration)
+        keyboardButton.tap()
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "keyboard before Home"))
+
+        openHomeFromTerminal()
+        XCTAssertNotNil(waitForKeyboardPresence(false, label: "Home"))
+        _ = try performLiveHerdrStep("prompt-3", in: configuration)
+        XCTAssertTrue(banner.waitForExistence(timeout: 90), "No banner over Home for the agent in tab 3.")
+        XCTAssertEqual(banner.label, "claude done, Herdr live · remux-ui · agents › 3")
+        banner.tap()
+        XCTAssertTrue(
+            waitForLabel(of: app.buttons["terminal.windows"].firstMatch, "Tab 3 of 3", timeout: 15),
+            "The banner didn't open tab 3."
+        )
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "keyboard back with the banner's tab"))
+        XCTAssertEqual(keyboardButton.label, "Hide keyboard controls")
+        captureLiveHerdrStep("k2-banner-from-home", in: configuration)
+
+        keyboardButton.tap()
+        XCTAssertNotNil(waitForKeyboardPresence(false, label: "the keyboard button's first tap"))
+        XCTAssertEqual(keyboardButton.label, "Show keyboard controls")
+    }
+
+    /// With the keyboard up in tab 1, a swipe to tab 2 and the Sessions sheet, then a banner for the agent in
+    /// tab 1: the tap closes the sheet and opens tab 1 with the keyboard up, and the first tap on Tabs opens
+    /// Tabs.
+    func testLiveHerdrBannerOverSessionsBringsTheKeyboardBackWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        let keyboardButton = app.buttons["terminal.keyboard"].firstMatch
+        let tabs = app.buttons["terminal.windows"].firstMatch
+        let banner = app.descendants(matching: .any)["herdr.notification.banner"].firstMatch
+        let sessionsSheet = app.otherElements["terminal.sessions.sheet"]
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        _ = try performLiveHerdrStep("reset", in: configuration)
+        keyboardButton.tap()
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "keyboard in tab 1"))
+        app.otherElements["terminal.screen"].firstMatch.swipeLeft()
+        XCTAssertTrue(waitForLabel(of: tabs, "Tab 2 of 3", timeout: 10), "The swipe didn't reach tab 2.")
+
+        openSessionSwitcherFromTerminal()
+        XCTAssertTrue(sessionsSheet.waitForExistence(timeout: 5))
+        _ = try performLiveHerdrStep("prompt-1", in: configuration)
+        XCTAssertTrue(banner.waitForExistence(timeout: 90), "No banner over Sessions for the agent in tab 1.")
+        banner.tap()
+        XCTAssertTrue(sessionsSheet.waitForNonExistence(timeout: 5), "The tap didn't close the Sessions sheet.")
+        XCTAssertTrue(waitForLabel(of: tabs, "Tab 1 of 3", timeout: 15), "The banner didn't open tab 1.")
+        XCTAssertNotNil(waitForKeyboardPresence(true, label: "keyboard back with the banner's tab"))
+        captureLiveHerdrStep("k3-banner-over-sessions", in: configuration)
+
+        tabs.tap()
+        let close = app.buttons["terminal.windows.close"].firstMatch
+        XCTAssertTrue(close.waitForExistence(timeout: 5), "The first tap on Tabs didn't open Tabs.")
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+    }
+
+    /// Herdr's notifications on a live server whose session has a three-pane tab (workspace `remux`) and a
+    /// second tab, `build`, with one agent pane. An agent waiting in the other tab shows a banner above the
+    /// open Sessions sheet; tapping it closes the sheet and takes the phone to that tab. An agent finishing
+    /// while Home is on screen shows a banner naming the server and session over Home; tapping it opens
+    /// the session at that agent's pane. A banner above the Panes sheet closes it too, and both sheets open
+    /// again afterwards. A bell in the session on screen vibrates and draws nothing. A banner over a server
+    /// form being filled in only goes away when tapped, keeping the typing. The harness makes each change on
+    /// the server when the test asks: `attention`, `finished`, `attention-again`, `bell`, `attention-form`.
+    func testLiveHerdrNotificationsWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        let banner = app.descendants(matching: .any)["herdr.notification.banner"].firstMatch
+        let panes = app.buttons.matching(identifier: "terminal.panes").firstMatch
+        let sessionsSheet = app.otherElements["terminal.sessions.sheet"]
+        let panesSheet = elementWithIdentifier("terminal.panes.sheet")
+
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        XCTAssertTrue(waitForLabel(of: panes, "Panes, 3 panes", timeout: 10))
+        captureLiveHerdrStep("n1-session", in: configuration)
+
+        openSessionSwitcherFromTerminal()
+        XCTAssertTrue(sessionsSheet.waitForExistence(timeout: 5))
+        try requestLiveHerdrStep("attention", in: configuration)
+        XCTAssertTrue(banner.waitForExistence(timeout: 20), "No banner for the agent waiting in the other tab.")
+        XCTAssertEqual(banner.label, "claude waiting, remux › build")
+        captureLiveHerdrStep("n2-banner-over-sessions-sheet", in: configuration)
+        banner.tap()
+        XCTAssertTrue(sessionsSheet.waitForNonExistence(timeout: 5), "The tap didn't close the Sessions sheet.")
+        XCTAssertTrue(waitForLabel(of: panes, "Panes, 1 pane", timeout: 10), "The tap didn't go to the other tab.")
+        XCTAssertFalse(banner.exists)
+        captureLiveHerdrStep("n3-tapped-other-tab", in: configuration)
+        openSessionSwitcherFromTerminal()
+        XCTAssertTrue(sessionsSheet.waitForExistence(timeout: 5), "The Sessions sheet didn't open again.")
+        app.buttons["terminal.sessions.close"].tap()
+        XCTAssertTrue(sessionsSheet.waitForNonExistence(timeout: 5))
+
+        openHomeFromTerminal()
+        try requestLiveHerdrStep("finished", in: configuration)
+        XCTAssertTrue(banner.waitForExistence(timeout: 20), "No banner over Home for the agent that finished.")
+        XCTAssertEqual(banner.label, "claude done, Herdr live · remux-ui · remux › 1")
+        captureLiveHerdrStep("n4-banner-over-home", in: configuration)
+        banner.tap()
+        waitForLiveTerminalReady(timeout: 30, expectedHostKey: configuration.expectedHostKey)
+        XCTAssertTrue(waitForLabel(of: panes, "Panes, 3 panes", timeout: 10), "The tap didn't open the agent's tab.")
+        captureLiveHerdrStep("n5-tapped-from-home", in: configuration)
+
+        panes.tap()
+        XCTAssertTrue(panesSheet.waitForExistence(timeout: 5))
+        try requestLiveHerdrStep("attention-again", in: configuration)
+        XCTAssertTrue(banner.waitForExistence(timeout: 20), "No banner above the Panes sheet.")
+        captureLiveHerdrStep("n5b-banner-over-panes-sheet", in: configuration)
+        banner.tap()
+        XCTAssertTrue(panesSheet.waitForNonExistence(timeout: 5), "The tap didn't close the Panes sheet.")
+        XCTAssertTrue(waitForLabel(of: panes, "Panes, 1 pane", timeout: 10), "The tap didn't go to the other tab.")
+        panes.tap()
+        XCTAssertTrue(panesSheet.waitForExistence(timeout: 5), "The Panes sheet didn't open again.")
+        app.buttons["terminal.panes.close"].tap()
+        XCTAssertTrue(panesSheet.waitForNonExistence(timeout: 5))
+
+        try requestLiveHerdrStep("bell", in: configuration)
+        _ = XCTWaiter.wait(for: [XCTestExpectation(description: "the bell arrives")], timeout: 3)
+        captureLiveHerdrStep("n6-bell", in: configuration)
+
+        openHomeFromTerminal()
+        let addServer = app.buttons["library.add-server"]
+        XCTAssertTrue(addServer.waitForExistence(timeout: 5))
+        addServer.tap()
+        let serverName = app.textFields["connection.name"]
+        XCTAssertTrue(serverName.waitForExistence(timeout: 5))
+        serverName.tap()
+        serverName.typeText("Draft server")
+        try requestLiveHerdrStep("attention-form", in: configuration)
+        XCTAssertTrue(banner.waitForExistence(timeout: 20), "No banner over the server form.")
+        XCTAssertEqual(banner.label, "claude waiting, Herdr live · remux-ui · remux › build")
+        captureLiveHerdrStep("n7-banner-over-server-form", in: configuration)
+        banner.tap()
+        XCTAssertTrue(banner.waitForNonExistence(timeout: 5), "The tap didn't put the banner away.")
+        XCTAssertTrue(serverName.exists, "The tap closed the server form.")
+        XCTAssertEqual(serverName.value as? String, "Draft server", "The typing in the server form was lost.")
+        captureLiveHerdrStep("n8-form-kept", in: configuration)
+        app.buttons["connection.cancel"].tap()
+        let discard = app.buttons["connection.discard"].firstMatch
+        XCTAssertTrue(discard.waitForExistence(timeout: 5), "Closing the typed-in form didn't ask before discarding it.")
+        discard.tap()
+        XCTAssertTrue(serverName.waitForNonExistence(timeout: 5))
+    }
+
+    /// Herdr's agents on a live server whose session has the fixture's three-pane tab (workspace `remux`),
+    /// with agent `claude` working in it, and a second tab, `build`, whose two panes each have an agent: one
+    /// blocked, and one working that finishes when the test asks (`finish`). Panes adds the agent's state to
+    /// its tile, Tabs shows the tab's agent, and Sessions the session's most urgent one. The fixture also has
+    /// a tab `docs` with two idle agents and a tab `api` whose agent works until the test asks for it to be
+    /// blocked (`block`). The terminal's Home button says an agent out of sight is blocked. Home shows the
+    /// first three agents, the most urgent first, each with the title its program set, and a row that says
+    /// what all six are doing. That row opens the Agents page: a section for each state, which folds and keeps
+    /// its count; the agent that gets blocked goes to the top of Blocked; the finished agent's row opens its
+    /// pane, where it counts as seen.
+    func testLiveHerdrAgentsWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        let banner = app.descendants(matching: .any)["herdr.notification.banner"].firstMatch
+        let panes = app.buttons.matching(identifier: "terminal.panes").firstMatch
+        let sessionsSheet = app.otherElements["terminal.sessions.sheet"]
+        func element(_ identifierPrefix: String, labelContaining text: String) -> XCUIElement {
+            app.descendants(matching: .any)
+                .matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", identifierPrefix, text))
+                .firstMatch
+        }
+        func labels(_ rows: XCUIElementQuery) -> [String] {
+            rows.allElementsBoundByIndex.map { $0.label }
+        }
+        func wait(for rows: XCUIElementQuery, toShow labels: [String]) -> Bool {
+            let deadline = Date().addingTimeInterval(15)
+            while Date() < deadline {
+                if rows.allElementsBoundByIndex.map({ $0.label }) == labels { return true }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            }
+            return false
+        }
+        func waitForValue(of element: XCUIElement, _ value: String, timeout: TimeInterval) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if element.exists, element.value as? String == value { return true }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            }
+            return false
+        }
+        let blocked = "Run eval sweep 3 on both GPUs, blocked, remux › build"
+        let done = "data | Deduplicate training shards, done, remux › build"
+        let fixing = "Fixing tests, working, remux › 1"
+        let review = "Review SSH pool sharing across every session the phone has open"
+        let changelog = "site | Write the changelog, idle, remux › docs"
+        let untitled = "claude, idle, remux › docs"
+
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        XCTAssertTrue(waitForLabel(of: panes, "Panes, 3 panes", timeout: 10))
+
+        openPanesSheet()
+        XCTAssertTrue(
+            element("terminal.pane.tile.", labelContaining: "Fixing tests · 2, working").waitForExistence(timeout: 10),
+            "The agent's pane tile didn't name its state."
+        )
+        captureLiveHerdrStep("a1-panes", in: configuration)
+        app.buttons["terminal.panes.close"].tap()
+
+        openWindowsSheet()
+        XCTAssertTrue(
+            element("terminal.window.tile.", labelContaining: "agent working").waitForExistence(timeout: 10),
+            "The tab's tile didn't show its agent."
+        )
+        XCTAssertEqual(app.buttons["terminal.windows.group.1"].label, "Workspace remux, agent blocked")
+        XCTAssertFalse(app.buttons["terminal.windows.group.more"].exists, "One workspace offered More.")
+        let newWorkspace = app.buttons["terminal.windows.group.new"]
+        XCTAssertTrue(newWorkspace.isHittable, "New Workspace doesn't follow the workspace's capsule.")
+        XCTAssertEqual(newWorkspace.frame.midY, app.buttons["terminal.windows.group.1"].frame.midY, accuracy: 1)
+        captureLiveHerdrStep("a2-tabs", in: configuration)
+        app.buttons["terminal.windows.close"].tap()
+
+        try requestLiveHerdrStep("finish", in: configuration)
+        XCTAssertTrue(banner.waitForExistence(timeout: 20), "No banner for the agent that finished in the other tab.")
+        XCTAssertTrue(banner.waitForNonExistence(timeout: 20))
+
+        openSessionSwitcherFromTerminal()
+        XCTAssertTrue(sessionsSheet.waitForExistence(timeout: 5))
+        XCTAssertTrue(
+            element("terminal.sessions.active-session", labelContaining: "agent blocked").waitForExistence(timeout: 5),
+            "The session's row didn't show its most urgent agent."
+        )
+        captureLiveHerdrStep("a3-sessions", in: configuration)
+        app.buttons["terminal.sessions.close"].tap()
+        XCTAssertTrue(sessionsSheet.waitForNonExistence(timeout: 5))
+
+        // In the terminal, the Home button says an agent out of sight is waiting.
+        let home = app.buttons["terminal.home"]
+        XCTAssertTrue(
+            waitForValue(of: home, "An agent is blocked", timeout: 10),
+            "The Home button didn't show that an agent out of sight is blocked."
+        )
+        captureLiveHerdrStep("a4-home-button", in: configuration)
+
+        // Home shows the list's first three agents, each saying its state, and a row for all of them.
+        home.tap()
+        let homeRows = app.descendants(matching: .any).matching(identifier: "library.agents.agent")
+        XCTAssertTrue(
+            wait(for: homeRows, toShow: [blocked, done, "\(review), working, remux › api"]),
+            "Home didn't show the first three agents, the most urgent first: \(labels(homeRows))"
+        )
+        let all = app.buttons["library.agents.all"]
+        XCTAssertTrue(all.waitForExistence(timeout: 5), "Home didn't offer the whole list with six agents.")
+        XCTAssertEqual(all.value as? String, "1 blocked · 1 done · 2 working · 2 idle")
+        captureLiveHerdrStep("a5-home", in: configuration)
+
+        // The Agents page has a section for each state that has agents.
+        all.tap()
+        let rows = app.descendants(matching: .any).matching(identifier: "agents.agent")
+        XCTAssertTrue(
+            wait(for: rows, toShow: [blocked, done, "\(review), working, remux › api", fixing, untitled, changelog]),
+            "The Agents page didn't list every agent by state: \(labels(rows))"
+        )
+        for (section, count) in [("blocked", "1 agent"), ("done", "1 agent"), ("working", "2 agents"), ("idle", "2 agents")] {
+            XCTAssertEqual(app.buttons["agents.section.\(section)"].value as? String, count, "The \(section) section's count.")
+        }
+        captureLiveHerdrStep("a6-agents", in: configuration)
+
+        // A section folds under its header and keeps its count; a tap anywhere on the header does it, its
+        // empty middle included.
+        app.buttons["agents.section.idle"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(
+            wait(for: rows, toShow: [blocked, done, "\(review), working, remux › api", fixing]),
+            "Folding Idle didn't hide its agents: \(labels(rows))"
+        )
+        XCTAssertEqual(app.buttons["agents.section.idle"].value as? String, "2 agents")
+        captureLiveHerdrStep("a7-agents-idle-folded", in: configuration)
+
+        // An agent that changes state while the page is open goes to the top of its new section.
+        try requestLiveHerdrStep("block", in: configuration)
+        XCTAssertTrue(
+            wait(for: rows, toShow: ["\(review), blocked, remux › api", blocked, done, fixing]),
+            "The agent that got blocked didn't move to the top of Blocked: \(labels(rows))"
+        )
+        XCTAssertEqual(app.buttons["agents.section.blocked"].value as? String, "2 agents")
+        XCTAssertEqual(app.buttons["agents.section.working"].value as? String, "1 agent")
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        captureLiveHerdrStep("a8-agents-after-block", in: configuration)
+
+        // A row opens its agent's pane, where the finished agent counts as seen.
+        rows.matching(NSPredicate(format: "label == %@", done)).firstMatch.tap()
+        XCTAssertTrue(waitForLabel(of: panes, "Panes, 2 panes", timeout: 10), "The row didn't go to the agent's tab.")
+        captureLiveHerdrStep("a9-opened-agent", in: configuration)
+        openPanesSheet()
+        XCTAssertTrue(
+            element("terminal.pane.tile.", labelContaining: "blocked").waitForExistence(timeout: 10),
+            "The blocked agent's pane tile didn't name its state."
+        )
+        XCTAssertTrue(
+            element("terminal.pane.tile.", labelContaining: "idle").waitForExistence(timeout: 10),
+            "The agent whose pane is on screen didn't count as seen."
+        )
+        app.buttons["terminal.panes.close"].tap()
+        XCTAssertTrue(
+            waitForValue(of: home, "An agent is blocked", timeout: 10),
+            "The Home button didn't keep showing the agent blocked in another tab."
+        )
+
+        // The Home button goes to Home, where the seen agent no longer shows as done.
+        home.tap()
+        XCTAssertTrue(
+            wait(for: homeRows, toShow: ["\(review), blocked, remux › api", blocked, fixing]),
+            "Home didn't drop the seen agent from the first three: \(labels(homeRows))"
+        )
+        XCTAssertEqual(all.value as? String, "2 blocked · 1 working · 3 idle")
+        captureLiveHerdrStep("a10-home-after-seen", in: configuration)
+    }
+
+    /// The agents of a session whose connection drops and comes back. While it is down every agent keeps its
+    /// section and its place, by its last known state, and its row says the session is reconnecting; the Home
+    /// button keeps its dot. A row tapped meanwhile opens the session, which goes to the agent's tab once it has
+    /// reconnected. The harness cuts the connection (`drop`) and lets the server answer again (`restore`).
+    func testLiveHerdrAgentsWhileReconnectingWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        func settle(_ seconds: TimeInterval) { RunLoop.current.run(until: Date().addingTimeInterval(seconds)) }
+        let panes = app.buttons.matching(identifier: "terminal.panes").firstMatch
+        let home = app.buttons["terminal.home"]
+        let rows = app.descendants(matching: .any).matching(identifier: "agents.agent")
+        func labels() -> [String] { rows.allElementsBoundByIndex.map { $0.label } }
+        func counts() -> [String] {
+            ["blocked", "working", "idle"].map { app.buttons["agents.section.\($0)"].value as? String ?? "none" }
+        }
+        func wait(for expected: [String]) -> Bool {
+            let deadline = Date().addingTimeInterval(60)
+            while Date() < deadline {
+                if labels() == expected { return true }
+                settle(0.2)
+            }
+            return false
+        }
+
+        home.tap()
+        let all = app.buttons["library.agents.all"]
+        XCTAssertTrue(all.waitForExistence(timeout: 10))
+        all.tap()
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10))
+        settle(1)
+        let connected = labels()
+        XCTAssertEqual(connected.count, 6)
+        XCTAssertEqual(counts(), ["1 agent", "3 agents", "2 agents"])
+        captureLiveHerdrStep("r1-agents-connected", in: configuration)
+
+        try requestLiveHerdrStep("drop", in: configuration)
+        XCTAssertTrue(
+            wait(for: connected.map { "\($0), Reconnecting" }),
+            "The agents didn't keep their places while their session reconnects: \(labels())"
+        )
+        XCTAssertEqual(counts(), ["1 agent", "3 agents", "2 agents"], "The sections changed while reconnecting.")
+        settle(1)
+        captureLiveHerdrStep("r2-agents-reconnecting", in: configuration)
+
+        // Home's rows say so too.
+        app.navigationBars["Agents"].buttons.firstMatch.tap()
+        let homeRows = app.descendants(matching: .any).matching(identifier: "library.agents.agent")
+        XCTAssertTrue(homeRows.firstMatch.waitForExistence(timeout: 10))
+        settle(1)
+        let homeLabels = homeRows.allElementsBoundByIndex.map { $0.label }
+        XCTAssertEqual(homeLabels, Array(connected.prefix(3)).map { "\($0), Reconnecting" })
+        captureLiveHerdrStep("r2-home-reconnecting", in: configuration)
+
+        // The blocked agent's row opens its session, which is still reconnecting.
+        homeRows.firstMatch.tap()
+        XCTAssertTrue(home.waitForExistence(timeout: 10), "The row didn't show the session.")
+        settle(1)
+        captureLiveHerdrStep("r3-opened-while-reconnecting", in: configuration)
+        try requestLiveHerdrStep("restore", in: configuration)
+        XCTAssertTrue(
+            waitForLabel(of: panes, "Panes, 2 panes", timeout: 90),
+            "The session didn't go to the agent's tab once it reconnected."
+        )
+        captureLiveHerdrStep("r4-reconnected-at-the-agent", in: configuration)
+    }
+
+    /// Herdr's workspaces on a live server, each showing its most urgent agent: the fixture's `remux`, with
+    /// agent `claude` working, then `api`, whose agent works and finishes when the test asks (`finish`),
+    /// `web`, with none, `notes`, whose agent is idle, and `infra`, whose agent is blocked. Sessions shows
+    /// each workspace's agent on its row, and collapses the session to one row that says it's current; Tabs
+    /// shows each workspace's agent on its capsule; the workspaces behind More show theirs in
+    /// its menu, top to bottom in Herdr's order then New Workspace, and on More once picked. Once `notes` and
+    /// `infra` close (`trim`), the three left fit as capsules, so there's no More and New Workspace ends the
+    /// capsules.
+    func testLiveHerdrWorkspaceAgentsWhenConfigured() throws {
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        let banner = app.descendants(matching: .any)["herdr.notification.banner"].firstMatch
+        let sessionsSheet = app.otherElements["terminal.sessions.sheet"]
+        let workspaceRows = app.buttons.matching(identifier: "terminal.sessions.herdr-workspace")
+        let more = app.buttons["terminal.windows.group.more"]
+        // The list makes only the rows it shows, so the workspaces are read as it scrolls, in order.
+        func listedWorkspaceRows() -> [String] {
+            let sessionList = app.descendants(matching: .any)["terminal.sessions.list"]
+            let newWorkspace = app.buttons["terminal.sessions.herdr-workspace.new"]
+            var listed: [String] = []
+            func read() {
+                for label in workspaceRows.allElementsBoundByIndex.map({ $0.label }) where !listed.contains(label) {
+                    listed.append(label)
+                }
+            }
+            read()
+            for _ in 0..<4 where !newWorkspace.exists || !newWorkspace.isHittable {
+                sessionList.swipeUp()
+                read()
+            }
+            return listed
+        }
+
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        try requestLiveHerdrStep("finish", in: configuration)
+        XCTAssertTrue(banner.waitForExistence(timeout: 20), "No banner for the agent that finished in api.")
+        XCTAssertTrue(banner.waitForNonExistence(timeout: 20))
+
+        openSessionSwitcherFromTerminal()
+        XCTAssertTrue(sessionsSheet.waitForExistence(timeout: 5))
+        XCTAssertTrue(workspaceRows.firstMatch.waitForExistence(timeout: 5), "The session didn't list its workspaces.")
+        captureLiveHerdrStep("w1-sessions", in: configuration)
+        XCTAssertEqual(listedWorkspaceRows(), [
+            "Workspace remux, 1 tab, agent working, current workspace",
+            "Workspace api, 1 tab, agent done",
+            "Workspace web, 1 tab",
+            "Workspace notes, 1 tab, agent idle",
+            "Workspace infra, 1 tab, agent blocked",
+        ], "The workspace rows didn't show their agents.")
+        captureLiveHerdrStep("w1b-sessions-scrolled", in: configuration)
+        // Collapsed, the session the user is in is marked on its own row; VoiceOver reads it as before.
+        let sessionRow = app.descendants(matching: .any).matching(identifier: "terminal.sessions.active-session").firstMatch
+        let sessionList = app.descendants(matching: .any)["terminal.sessions.list"]
+        for _ in 0..<4 where !sessionRow.isHittable {
+            sessionList.swipeDown()
+        }
+        XCTAssertEqual(sessionRow.value as? String, "Expanded")
+        sessionRow.tap()
+        XCTAssertTrue(waitForValue("Collapsed", of: sessionRow, timeout: 5), "The session didn't collapse.")
+        XCTAssertTrue(workspaceRows.firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(sessionRow.label.hasSuffix(", current session"), sessionRow.label)
+        captureLiveHerdrStep("w1c-sessions-collapsed", in: configuration)
+        sessionRow.tap()
+        XCTAssertTrue(waitForValue("Expanded", of: sessionRow, timeout: 5), "The session didn't expand again.")
+        app.buttons["terminal.sessions.close"].tap()
+        XCTAssertTrue(sessionsSheet.waitForNonExistence(timeout: 5))
+
+        openWindowsSheet()
+        XCTAssertTrue(
+            waitForLabel(of: app.buttons["terminal.windows.group.1"], "Workspace remux, agent working", timeout: 10),
+            "The capsule of the workspace on screen didn't show its agent."
+        )
+        XCTAssertEqual(app.buttons["terminal.windows.group.2"].label, "Workspace api, agent done")
+        XCTAssertEqual(app.buttons["terminal.windows.group.3"].label, "Workspace web")
+        XCTAssertEqual(more.label, "More workspaces")
+        XCTAssertTrue(app.buttons["terminal.window.new"].isHittable, "New Tab isn't offered.")
+        XCTAssertFalse(app.buttons["New Workspace"].exists, "New Workspace is offered outside More's menu.")
+        captureLiveHerdrStep("w2-tabs", in: configuration)
+
+        more.tap()
+        let infra = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "infra")).firstMatch
+        XCTAssertTrue(infra.waitForExistence(timeout: 5), "More didn't list infra.")
+        let notes = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "notes")).firstMatch
+        XCTAssertTrue(notes.exists)
+        XCTAssertLessThan(notes.frame.minY, infra.frame.minY, "More didn't list its workspaces top to bottom in Herdr's order.")
+        let menuNewWorkspace = app.buttons["New Workspace"]
+        XCTAssertTrue(menuNewWorkspace.exists, "More's menu doesn't offer New Workspace.")
+        XCTAssertLessThan(infra.frame.minY, menuNewWorkspace.frame.minY, "New Workspace doesn't end More's menu.")
+        XCTAssertEqual(
+            app.buttons.matching(NSPredicate(format: "label == %@", "New Workspace")).count, 1,
+            "New Workspace is offered twice."
+        )
+        captureLiveHerdrStep("w3-more-menu", in: configuration)
+        infra.tap()
+        XCTAssertTrue(
+            waitForLabel(of: more, "Workspace infra, agent blocked, more workspaces", timeout: 10),
+            "More didn't show the picked workspace's agent."
+        )
+        captureLiveHerdrStep("w4-more-picked", in: configuration)
+        app.buttons["terminal.windows.close"].tap()
+        XCTAssertTrue(app.buttons["terminal.windows.close"].waitForNonExistence(timeout: 5))
+
+        try requestLiveHerdrStep("trim", in: configuration)
+        openWindowsSheet()
+        XCTAssertTrue(more.waitForNonExistence(timeout: 15), "Three workspaces still offered More.")
+        XCTAssertEqual(
+            (1...3).map { app.buttons["terminal.windows.group.\($0)"].label },
+            ["Workspace remux, agent working", "Workspace api, agent done", "Workspace web"]
+        )
+        let newWorkspace = app.buttons["terminal.windows.group.new"]
+        XCTAssertTrue(newWorkspace.isHittable, "New Workspace doesn't end the capsules.")
+        XCTAssertEqual(newWorkspace.label, "New Workspace")
+        XCTAssertEqual(newWorkspace.frame.midY, app.buttons["terminal.windows.group.3"].frame.midY, accuracy: 1)
+        XCTAssertGreaterThan(newWorkspace.frame.minX, app.buttons["terminal.windows.group.3"].frame.maxX)
+        captureLiveHerdrStep("w5-tabs-three-workspaces", in: configuration)
+        app.buttons["terminal.windows.close"].tap()
+    }
+
+    /// Herdr's popup on a live server, opened by a second Herdr client on the tab the phone shows, as from a
+    /// Mac. The phone attaches to the popup's terminal and shows it in a frame filling the terminal area at
+    /// the panes' font, with its title and the tab it is over; Tabs and Panes are held, Sessions isn't. The
+    /// popup's terminal takes the phone's grid, which a rotation changes by rows and columns, not text size, and
+    /// the keyboard covers without changing; it keeps it while the other client types, and through a quiet
+    /// minute; Home gives it back. Typing, the composer and swipes go into it: an arrow reaches a program asking
+    /// for application cursor keys as one, a shell's history scrolls, and a program reporting the mouse gets wheel
+    /// steps and a tap as a click. A long press on a word selects it, and Copy copies it.
+    /// btop says the grid it has is too small, with its size; Claude Code takes the phone's keys. Each
+    /// popup closes when its program exits. Screens in dark, then Latte.
+    /// The harness answers each `<step>.request` with `<step>.done`, and `<step>.out` for what it read:
+    /// `open-shell`, `open-probe`, `open-btop` and `open-claude` open the popups from the other client,
+    /// `mac-claims` and `mac-types` type there, `read` captures its screen, `winsize` reads the popup's
+    /// terminal size as "rows columns", and `end-claude` ends Claude Code (its first-run screens don't quit on
+    /// Control-C). The other client draws the popup's terminal in its own popup box, which shows only its top
+    /// rows while the phone's grid is taller, so what the test reads there is written after a `clear`. The
+    /// harness puts `key_probe.py` in the server's home, which shows the bytes of each key it gets.
+    func testLiveHerdrPopupFrameWhenConfigured() throws {
+        app.launchEnvironment["REMUX_TRACE_GHOSTTY_DIAGNOSTICS"] = "1"
+        let configuration = try launchLiveHerdrApp(requiringSteps: true)
+        // A failure in a landscape phase ends the test there; the tests after it start in portrait.
+        addTeardownBlock { XCUIDevice.shared.orientation = .portrait }
+        let popup = app.descendants(matching: .any)["terminal.popup"].firstMatch
+        let content = app.descendants(matching: .any)["terminal.popup.content"].firstMatch
+        let title = app.staticTexts["terminal.popup.title"].firstMatch
+        let tab = app.staticTexts["terminal.popup.tab"].firstMatch
+        let tabs = app.buttons["terminal.windows"].firstMatch
+        let panes = app.buttons["terminal.panes"].firstMatch
+        let sessions = app.buttons["terminal.sessions"].firstMatch
+        typealias Grid = (rows: Int, columns: Int)
+        func step(_ name: String) throws -> String {
+            try performLiveHerdrStep(name, in: configuration)
+        }
+        func capture(_ name: String) {
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            captureLiveHerdrStep(name, in: configuration)
+        }
+        func showKeyboard() {
+            guard !app.keyboards.firstMatch.exists else { return }
+            content.tap()
+            XCTAssertNotNil(waitForKeyboardPresence(true, label: "popup keyboard", timeout: 8))
+        }
+        func hideKeyboard() {
+            guard app.keyboards.firstMatch.exists else { return }
+            app.buttons["terminal.keyboard"].tap()
+            XCTAssertNotNil(waitForKeyboardPresence(false, label: "popup keyboard hide", timeout: 8))
+        }
+        /// Shell commands start with a space, as `sendTerminalCommand`'s do, to stay out of the shell's history.
+        func typeIntoPopup(_ text: String) {
+            showKeyboard()
+            app.typeText(text)
+        }
+        func screen(containing text: String, timeout: TimeInterval = 10) throws -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if try step("read").contains(text) { return true }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            }
+            return false
+        }
+        /// The popup's terminal size once `condition` holds for it, as its program sees it.
+        func popupGrid(_ context: String, where condition: (Grid) -> Bool = { _ in true }) throws -> Grid? {
+            let deadline = Date().addingTimeInterval(10)
+            var last: Grid?
+            while Date() < deadline {
+                let parts = try step("winsize").split(whereSeparator: \.isWhitespace).compactMap { Int($0) }
+                if parts.count == 2 {
+                    last = (parts[0], parts[1])
+                    if let last, condition(last) { return last }
+                }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            }
+            XCTFail("The popup's terminal was \(last.map { "\($0.rows)x\($0.columns)" } ?? "unread") \(context).")
+            return nil
+        }
+        /// Asks the popup's shell for its size, typing with the keyboard up, and checks it says `grid`.
+        func assertSttySays(_ grid: Grid, _ context: String) throws {
+            typeIntoPopup(" clear; stty size\n")
+            XCTAssertTrue(try screen(containing: "\(grid.rows) \(grid.columns)"), "stty didn't say \(grid.rows) \(grid.columns) \(context).")
+        }
+        /// The numbers on the other client's screen, which shows the popup's terminal.
+        func numbersOnScreen() throws -> [Int] {
+            let edges = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "│┃║|"))
+            return try step("read").split(whereSeparator: \.isNewline).compactMap {
+                Int($0.trimmingCharacters(in: edges))
+            }
+        }
+        func assertNavigationHeld(_ held: Bool, _ context: String) {
+            XCTAssertEqual(tabs.isEnabled, !held, "Tabs \(held ? "worked" : "stayed held") \(context).")
+            XCTAssertEqual(panes.isEnabled, !held, "Panes \(held ? "worked" : "stayed held") \(context).")
+            XCTAssertTrue(sessions.isEnabled, "Sessions was held \(context).")
+        }
+        func backToSession() {
+            let activeSession = app.descendants(matching: .any)["library.active-session.show"].firstMatch
+            XCTAssertTrue(activeSession.waitForExistence(timeout: 5))
+            activeSession.tap()
+        }
+
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60, expectedHostKey: configuration.expectedHostKey)
+        assertNavigationHeld(false, "before any popup")
+        capture("f0-panes-dark")
+
+        // The other client holds the tab's size, then opens a shell popup over it.
+        _ = try step("mac-claims")
+        _ = try step("open-shell")
+        XCTAssertTrue(popup.waitForExistence(timeout: 15), "The popup opened on the tab on screen didn't show.")
+        XCTAssertFalse(title.label.isEmpty, "The popup's frame has no title.")
+        XCTAssertTrue(tab.label.hasPrefix("over "), "The popup's frame doesn't say which tab it is over: \(tab.label)")
+        XCTAssertFalse(app.buttons["terminal.popup.close"].exists, "The popup has a close button.")
+        XCTAssertFalse(app.buttons["terminal.popup.expand"].exists, "The popup has an Expand button.")
+        assertNavigationHeld(true, "under the popup")
+
+        // The popup's terminal has the phone's grid, narrower than the other client's popup.
+        let full = try XCTUnwrap(try popupGrid("at the phone's size") { $0.columns < 80 })
+        capture("f1-popup-dark")
+
+        // The keyboard covers the bottom of the popup's terminal, which slides up, and takes none of its rows.
+        showKeyboard()
+        let withKeyboard = try XCTUnwrap(try popupGrid("with the keyboard up") { $0 == full })
+        try assertSttySays(withKeyboard, "with the keyboard up")
+        capture("f2-popup-dark-keyboard")
+        hideKeyboard()
+        XCTAssertNotNil(try popupGrid("with the keyboard down again") { $0 == full })
+
+        // Landscape in dark, with the keyboard down and up.
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let darkLandscape = try XCTUnwrap(try popupGrid("in landscape") { $0.columns > full.columns })
+        capture("f2l-popup-dark-landscape")
+        showKeyboard()
+        XCTAssertNotNil(try popupGrid("in landscape with the keyboard up") { $0 == darkLandscape })
+        capture("f2lk-popup-dark-landscape-keyboard")
+        hideKeyboard()
+        XCUIDevice.shared.orientation = .portrait
+        XCTAssertNotNil(try popupGrid("back in portrait") { $0 == full })
+
+        // A quiet popup keeps its attach past Herdr's minute for an idle background bridge.
+        RunLoop.current.run(until: Date().addingTimeInterval(65))
+        XCTAssertNotNil(try popupGrid("after a quiet minute") { $0 == full })
+        typeIntoPopup(" clear; echo still-$((6*7))\n")
+        XCTAssertTrue(try screen(containing: "still-42"), "Typing after a quiet minute didn't reach the popup.")
+        hideKeyboard()
+
+        // A long press selects a word of the popup's terminal, as on a pane, and Copy copies it.
+        UIPasteboard.general.string = "REMUX_HERDR_POPUP_COPY_SENTINEL"
+        typeIntoPopup(" clear; echo popupword-$((6*7))\n")
+        XCTAssertTrue(try screen(containing: "popupword-42"), "echo didn't run in the popup.")
+        hideKeyboard()
+        content.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 20, dy: 8)).press(forDuration: 0.7)
+        let popupCopy = waitForCopyMenuItem(timeout: 5)
+        capture("f2c-popup-dark-selected")
+        popupCopy.tap()
+        XCTAssertEqual(pasteIntoEmptyComposer(), "popupword-42", "A word of the popup didn't copy as itself.")
+        clearAndCloseComposer()
+        hideKeyboard()
+        // A tap ends the selection, as on a pane; the next brings up the keyboard.
+        content.tap()
+
+        // Herdr encodes the phone's keys for the program's modes: an arrow reaches a program asking for
+        // application cursor keys as one.
+        typeIntoPopup(" clear; python3 -I ~/key_probe.py decckm ~/decckm.log\n")
+        XCTAssertTrue(try screen(containing: "probe decckm ready"), "The key probe didn't start.")
+        app.typeKey(.upArrow, modifierFlags: [])
+        XCTAssertTrue(try screen(containing: #"b'\x1bOA'"#), "An arrow didn't reach the program as an application cursor key.")
+        app.typeText("QQ")
+        hideKeyboard()
+
+        // A swipe scrolls the shell's history, and back.
+        typeIntoPopup(" clear; seq 1 200\n")
+        XCTAssertTrue(try screen(containing: "199"), "seq didn't run in the popup.")
+        hideKeyboard()
+        let bottom = try XCTUnwrap(try numbersOnScreen().min())
+        content.swipeDown()
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        let scrolled = try XCTUnwrap(try numbersOnScreen().min())
+        XCTAssertLessThan(scrolled, bottom, "A swipe didn't scroll the popup's history.")
+        capture("f3-popup-dark-scrolled")
+        content.swipeUp()
+        content.swipeUp()
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertEqual(try numbersOnScreen().min(), bottom, "Swiping back didn't return to the popup's newest lines.")
+
+        // The composer's message goes into the popup.
+        app.buttons["terminal.composer.toggle"].tap()
+        let composerField = app.textViews["terminal.composer.field"]
+        XCTAssertTrue(composerField.waitForExistence(timeout: 3))
+        composerField.tap()
+        composerField.typeText(" clear; echo from-the-$((6*7))-composer")
+        app.buttons["terminal.composer.send"].tap()
+        XCTAssertTrue(try screen(containing: "from-the-42-composer"), "The composer's message didn't reach the popup.")
+        if composerField.exists { app.buttons["terminal.composer.toggle"].tap() }
+        hideKeyboard()
+
+        // The other client's typing goes into the popup, which keeps the phone's size.
+        let held = try XCTUnwrap(try popupGrid("before the other client typed"))
+        _ = try step("mac-types")
+        XCTAssertTrue(try screen(containing: "typed-on-mac"), "The other client's typing didn't reach the popup.")
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        let afterMac = try XCTUnwrap(try popupGrid("after the other client typed"))
+        XCTAssertTrue(afterMac == held, "The other client's typing took the popup's size.")
+
+        // Home gives the popup's size back to the other client; coming back takes it again.
+        openHomeFromTerminal()
+        let given = try XCTUnwrap(try popupGrid("with the phone on Home") { $0.columns > held.columns })
+        XCTAssertGreaterThan(given.columns, held.columns)
+        backToSession()
+        XCTAssertTrue(popup.waitForExistence(timeout: 20), "Coming back didn't land on the popup.")
+        XCTAssertNotNil(try popupGrid("back on the popup") { $0 == held })
+        assertNavigationHeld(true, "back on the popup")
+
+        // Latte, the light theme, while the popup is open.
+        openHomeFromTerminal()
+        app.buttons["library.settings"].tap()
+        XCTAssertTrue(app.buttons["Latte"].waitForExistence(timeout: 5))
+        app.buttons["Latte"].tap()
+        app.navigationBars.buttons.firstMatch.tap()
+        backToSession()
+        XCTAssertTrue(popup.waitForExistence(timeout: 20))
+        typeIntoPopup(" clear; ls /\n")
+        capture("f4k-popup-light-keyboard")
+        hideKeyboard()
+        capture("f4-popup-light")
+
+        // Landscape gives the popup the wider grid, at the same font; portrait takes it back.
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let landscape = try XCTUnwrap(try popupGrid("in landscape") { $0.columns > full.columns })
+        XCTAssertLessThan(landscape.rows, full.rows)
+        capture("f5-popup-light-landscape")
+        showKeyboard()
+        let landscapeWithKeyboard = try XCTUnwrap(try popupGrid("in landscape with the keyboard up") { $0 == landscape })
+        try assertSttySays(landscapeWithKeyboard, "in landscape with the keyboard up")
+        capture("f5k-popup-light-landscape-keyboard")
+        hideKeyboard()
+        XCUIDevice.shared.orientation = .portrait
+        XCTAssertNotNil(try popupGrid("back in portrait") { $0 == full })
+
+        // The shell exits, the popup closes, and the panes come back with Tabs and Panes.
+        typeIntoPopup(" exit\n")
+        XCTAssertTrue(popup.waitForNonExistence(timeout: 15), "The popup stayed after its program exited.")
+        hideKeyboard()
+        assertNavigationHeld(false, "once the popup closed")
+        capture("f6-popup-closed")
+
+        // A program reporting the mouse gets a swipe as wheel steps, in its own grid.
+        _ = try step("open-probe")
+        XCTAssertTrue(popup.waitForExistence(timeout: 15), "The wheel probe's popup didn't show.")
+        XCTAssertTrue(try screen(containing: "probe ready"), "The wheel probe didn't start.")
+        content.swipeDown()
+        XCTAssertTrue(try screen(containing: "wheel up at"), "A swipe didn't reach the program as the wheel.")
+        content.swipeUp()
+        XCTAssertTrue(try screen(containing: "wheel down at"), "A swipe didn't reach the program as the wheel.")
+        // A tap is a click there, as on a pane: a press and its release.
+        content.tap()
+        XCTAssertTrue(try screen(containing: "press at"), "A tap didn't reach the program as a click.")
+        XCTAssertTrue(try screen(containing: "release at"), "A tap's release didn't reach the program.")
+        capture("f7-popup-light-wheel")
+        typeIntoPopup("q")
+        XCTAssertTrue(popup.waitForNonExistence(timeout: 15), "The wheel probe's popup stayed after it quit.")
+        hideKeyboard()
+
+        // btop draws at 80x24 or more; at the phone's grid it says so, with the size it has.
+        _ = try step("open-btop")
+        XCTAssertTrue(popup.waitForExistence(timeout: 15), "btop's popup didn't show.")
+        let btopGrid = try XCTUnwrap(try popupGrid("under btop"))
+        XCTAssertTrue(
+            try screen(containing: "Width = \(btopGrid.columns) Height = \(btopGrid.rows)"),
+            "btop didn't say the popup's grid, \(btopGrid.columns)x\(btopGrid.rows)."
+        )
+        capture("f8-popup-light-btop")
+        typeIntoPopup("q")
+        XCTAssertTrue(popup.waitForNonExistence(timeout: 15), "btop's popup stayed after it quit.")
+        hideKeyboard()
+
+        // Claude Code in a popup takes the phone's keys, and its popup closes when it exits.
+        _ = try step("open-claude")
+        XCTAssertTrue(popup.waitForExistence(timeout: 15), "The Claude Code popup didn't show.")
+        // Its first-run screen, or its name once past it.
+        let claudeDrew = try screen(containing: "Let's get started", timeout: 20) || screen(containing: "Claude", timeout: 1)
+        XCTAssertTrue(claudeDrew, "Claude Code didn't draw in the popup.")
+        capture("f9-popup-light-claude")
+        let before = try step("read")
+        typeIntoPopup("\n")
+        hideKeyboard()
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
+        XCTAssertNotEqual(try step("read"), before, "The phone's key didn't reach Claude Code.")
+        capture("f10-popup-light-claude-key")
+        _ = try step("end-claude")
+        XCTAssertTrue(popup.waitForNonExistence(timeout: 15), "The Claude Code popup stayed after it exited.")
+        assertNavigationHeld(false, "once Claude Code's popup closed")
+    }
+
+    /// Asks the harness for `step` and waits for it to answer; returns what it wrote for the step.
+    private func performLiveHerdrStep(_ step: String, in configuration: LiveHerdrConfiguration) throws -> String {
+        let directory = URL(fileURLWithPath: try XCTUnwrap(configuration.stepDirectory))
+        let done = directory.appendingPathComponent("\(step).done")
+        try? FileManager.default.removeItem(at: done)
+        try requestLiveHerdrStep(step, in: configuration)
+        let deadline = Date().addingTimeInterval(20)
+        while !FileManager.default.fileExists(atPath: done.path) {
+            guard Date() < deadline else {
+                XCTFail("The harness didn't answer step \(step).")
+                return ""
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        let output = (try? String(contentsOf: directory.appendingPathComponent("\(step).out"), encoding: .utf8)) ?? ""
+        try? FileManager.default.removeItem(at: done)
+        return output
+    }
+
+    private func waitForLabel(of element: XCUIElement, _ label: String, timeout: TimeInterval) -> Bool {
+        let expectation = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", label),
+            object: element
+        )
+        return XCTWaiter.wait(for: [expectation], timeout: timeout) == .completed
+    }
+
+    private func requestLiveHerdrStep(_ step: String, in configuration: LiveHerdrConfiguration) throws {
+        let directory = try XCTUnwrap(configuration.stepDirectory)
+        try Data().write(to: URL(fileURLWithPath: directory).appendingPathComponent("\(step).request"))
+    }
+
+    /// Launches the app with the live Herdr configuration's server saved, with its session or `sessionName`.
+    private func launchLiveHerdrApp(
+        sessionName: String? = nil,
+        requiringSteps: Bool = false
+    ) throws -> LiveHerdrConfiguration {
+        guard let path = ProcessInfo.processInfo.environment["REMUX_LIVE_HERDR_UI_CONFIG"], !path.isEmpty else {
+            throw XCTSkip("Set REMUX_LIVE_HERDR_UI_CONFIG to run the live Herdr UI test.")
+        }
+        let configuration = try JSONDecoder().decode(
+            LiveHerdrConfiguration.self,
+            from: Data(contentsOf: URL(fileURLWithPath: path))
+        )
+        if requiringSteps, configuration.stepDirectory == nil {
+            throw XCTSkip("Set stepDirectory in the live Herdr configuration to run the notification test.")
+        }
+        app.launchEnvironment["REMUX_DEBUG_SEED_CONNECTION"] = "1"
+        app.launchEnvironment["REMUX_DEBUG_SERVER_NAME"] = configuration.displayName ?? "Live Herdr"
+        app.launchEnvironment["REMUX_DEBUG_SERVER_HOST"] = configuration.host
+        app.launchEnvironment["REMUX_DEBUG_SERVER_PORT"] = configuration.port ?? "22"
+        app.launchEnvironment["REMUX_DEBUG_SERVER_USERNAME"] = configuration.username
+        app.launchEnvironment["REMUX_DEBUG_CREDENTIALS_FILE"] = path
+        app.launchEnvironment["REMUX_DEBUG_HERDR_SESSION"] = sessionName ?? configuration.sessionName
+        app.launchEnvironment["REMUX_DEBUG_HERDR_EXECUTABLE_PATH"] = configuration.herdrExecutablePath
+        if let tmuxExecutablePath = configuration.tmuxExecutablePath {
+            app.launchEnvironment["REMUX_DEBUG_TMUX_EXECUTABLE_PATH"] = tmuxExecutablePath
+        }
+        app.launchEnvironment["REMUX_DEBUG_EPHEMERAL_STORAGE"] = "1"
+        launchedLiveSSHApp = true
+        app.launch()
+        return configuration
+    }
+
+    private func captureLiveHerdrStep(_ name: String, in configuration: LiveHerdrConfiguration) {
+        let screenshot = XCUIScreen.main.screenshot()
+        let attachment = XCTAttachment(screenshot: screenshot)
+        attachment.name = "herdr-\(name)"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        guard let directory = configuration.captureDirectory else { return }
+        let url = URL(fileURLWithPath: directory).appendingPathComponent("herdr-\(name).png")
+        XCTAssertNoThrow(try screenshot.pngRepresentation.write(to: url))
+    }
+
+    func testLiveWindowSwitchKeyboardTraceWhenConfigured() throws {
+        let sessionName = try generatedLiveLatencySessionName("keyboard-switch")
+        defer { cleanupGeneratedLiveLatencySessionIfPossible(sessionName) }
+        app.launchEnvironment["REMUX_TRACE_GHOSTTY_DIAGNOSTICS"] = "1"
+        app.launchEnvironment["REMUX_TRACE_COMPOSER_PERF"] = "1"
+        try launchLiveSSHAppIfConfigured(traceRuntime: true, sessionNameOverride: sessionName)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 60)
+        sendTerminalCommand("tmux new-window -d -n second; printf 'FIRST_WINDOW\\n'")
+        let terminal = app.otherElements["terminal.screen"].firstMatch
+        let windows = app.buttons["terminal.windows"]
+        XCTAssertTrue(waitForSoftwareKeyboardOnScreen(timeout: 5))
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
+        let initialContinuity = try XCTUnwrap(waitForKeyboardContinuity(owner: "terminal"))
+        attachScreenshot(named: "keyboard-switch-start")
+        for index in 0..<6 {
+            let from = terminal.coordinate(withNormalizedOffset: CGVector(dx: index % 2 == 0 ? 0.8 : 0.2, dy: 0.2))
+            let to = terminal.coordinate(withNormalizedOffset: CGVector(dx: index % 2 == 0 ? 0.2 : 0.8, dy: 0.2))
+            from.press(forDuration: 0.05, thenDragTo: to)
+            let destination = index % 2 == 0 ? "2 of 2" : "1 of 2"
+            let switched = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "label CONTAINS %@", destination), object: windows
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [switched], timeout: 15), .completed, "windows label \(windows.label)")
+            waitForLiveTerminalReady(timeout: 15)
+            XCTAssertTrue(waitForSoftwareKeyboardOnScreen(timeout: 5))
+            let continuity = try XCTUnwrap(waitForKeyboardContinuity(owner: "terminal"))
+            XCTAssertEqual(continuity.willHideCount, initialContinuity.willHideCount)
+            attachScreenshot(named: "keyboard-switch-\(index)")
+        }
+        // Only the command's output joins the marker's halves, so the typed line alone can't satisfy the capture.
+        sendTerminalCommand("printf 'REMUX_KEYBOARD_SWITCH_%s\\n' INPUT_OK")
+        recordLiveTmuxWindowPaneCaptureExpectation(
+            sessionName: sessionName, windowIndex: 1, paneIndex: 1,
+            marker: "REMUX_KEYBOARD_SWITCH_INPUT_OK"
+        )
+    }
+
     func testLiveSSHKeyboardResizeTraceWhenConfigured() throws {
         let sessionName = try generatedLiveLatencySessionName("keyboard")
         defer {
@@ -1609,7 +4474,7 @@ final class RemuxAppUITests: XCTestCase {
 
         waitForLiveTerminalInputReady(timeout: 10)
         app.typeText(
-            "for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do echo REMUX_KEYBOARD_RESIZE_RENDER_$n ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789; done\r"
+            " for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do echo REMUX_KEYBOARD_RESIZE_RENDER_$n ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789; done\r"
         )
         assertLiveTerminalScreenshotContainsRenderedContent()
 
@@ -1976,6 +4841,18 @@ final class RemuxAppUITests: XCTestCase {
         tapPickerButton(identifier: "terminal.window.tile.2", fallbackLabel: "Window 2 of 2")
         waitForLiveTerminalReady(timeout: 30)
 
+        // A preview fills its tile and is drawn past its sides; the tile beside the window on screen still
+        // takes the touches on its own right edge.
+        let windows = app.buttons.matching(identifier: "terminal.windows").firstMatch
+        openWindowsSheet()
+        XCTAssertTrue(waitForValue("Preview ready", of: app.buttons["terminal.window.tile.2"], timeout: 10))
+        app.buttons["terminal.window.tile.1"].coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        XCTAssertTrue(waitForLabel(of: windows, "Window 1 of 2", timeout: 10), "A tap on tile 1's right edge didn't go to window 1.")
+        waitForLiveTerminalReady(timeout: 30)
+        openWindowsSheet()
+        tapPickerButton(identifier: "terminal.window.tile.2", fallbackLabel: "Window 2 of 2")
+        waitForLiveTerminalReady(timeout: 30)
+
         openPanesSheet()
         tapPickerButton(identifier: "terminal.pane.split.right", fallbackLabel: "Split right")
         waitForLiveTerminalReady(timeout: 30)
@@ -2009,9 +4886,9 @@ final class RemuxAppUITests: XCTestCase {
         removePickerItem(
             tileIdentifier: "terminal.window.tile.2",
             actionIdentifier: "terminal.window.remove.2",
-            actionLabel: "Remove Window 2",
+            actionLabel: "Close",
             confirmIdentifier: "terminal.window.remove.confirm.2",
-            confirmLabel: "Remove Window 2"
+            confirmLabel: "Close Window 2"
         )
         XCTAssertTrue(
             waitForElementToDisappear(app.buttons["terminal.window.tile.2"], timeout: 10),
@@ -2037,7 +4914,8 @@ final class RemuxAppUITests: XCTestCase {
     }
 
     func testLiveComposerTypingPerfWhenConfigured() throws {
-        let transcript = "Profile the composer hypothesis path"
+        // It starts the submitted line, so it starts with a space, as typed commands do, to stay out of the history.
+        let transcript = " Profile the composer hypothesis path"
         // Enables the body-eval probe and its accessibility marker without
         // REMUX_UI_TESTING, which would swap in the fake UI-testing
         // transport and break the live SSH connection.
@@ -2113,21 +4991,21 @@ final class RemuxAppUITests: XCTestCase {
             return
         }
 
-        // Submit to the real tmux session; success closes the composer.
-        // The reversed token only appears in the
+        // Submit to the real tmux session; success clears the draft and
+        // restores the placeholder. The reversed token only appears in the
         // pane when the pasted command actually executed remotely.
         let send = app.buttons["terminal.composer.send"]
         XCTAssertTrue(send.waitForExistence(timeout: 5))
-        let composerBounds = app.otherElements["terminal.composer.bounds"]
+        let placeholder = app.staticTexts["terminal.composer.placeholder"]
         let submitStart = Date()
         send.tap()
         let submitDeadline = Date().addingTimeInterval(20)
-        while Date() < submitDeadline, composerBounds.exists {
+        while Date() < submitDeadline, !placeholder.exists {
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         }
         XCTAssertTrue(
-            !composerBounds.exists,
-            "Composer should close after a successful live submit."
+            placeholder.exists,
+            "Composer draft should clear after a successful live submit."
         )
         let submitMs = Date().timeIntervalSince(submitStart) * 1000
 
@@ -2792,6 +5670,7 @@ final class RemuxAppUITests: XCTestCase {
         )
     }
 
+    /// A hold then a sideways drag sends one arrow per column of travel, and nothing more while the thumb rests.
     func testLiveTerminalLongPressSteeringWhenConfigured() throws {
         let sessionName = try generatedLiveLatencySessionName("steering")
         defer {
@@ -2802,29 +5681,19 @@ final class RemuxAppUITests: XCTestCase {
         openFirstSavedSession()
         waitForLiveTerminalReady(timeout: 90)
 
-        let collector = [
-            #"tty=/dev/tty"#,
-            #"saved=$(stty -g <$tty) || exit"#,
-            #"trap "stty $saved <$tty" EXIT"#,
-            #"stty raw -echo <$tty"#,
-            #"data= chunk="#,
-            #"IFS= read -r -k 3 -t 8 chunk <$tty; status=$?; [[ -n $chunk ]] && data+=$chunk"#,
-            #"while (( status == 0 )); do chunk=; IFS= read -r -k 3 -t 0.6 chunk <$tty; status=$?; [[ -n $chunk ]] && data+=$chunk; done"#,
-            #"stty $saved <$tty || exit; trap - EXIT"#,
-            #"esc=$(printf "\033"); csi="${esc}[D"; ss3="${esc}OD"; rest=$data; count=0; valid=1"#,
-            #"while [[ -n $rest ]]; do if [[ $rest == ${csi}* ]]; then rest=${rest[4,-1]}; elif [[ $rest == ${ss3}* ]]; then rest=${rest[4,-1]}; else valid=0; break; fi; (( count++ )); done"#,
-            #"if (( valid && count >= 3 )); then print -r -- REMUX_STEER_REPEAT_OK; else hex=$(print -rn -- "$data" | od -An -tx1 | tr -d " \n"); print -r -- "REMUX_STEER_REPEAT_FAIL_$hex"; fi"#,
-        ].joined(separator: "; ")
-        sendTerminalCommand("zsh -fc '\(collector)'")
-        hideKeyboardIfPresent()
-
         let terminal = app.otherElements["terminal.screen"].firstMatch
         XCTAssertTrue(terminal.waitForExistence(timeout: 10))
+        sendTerminalCommand(arrowKeyCollector(name: "STEER", passes: "l == 4 && r + u + d == 0"))
+        hideKeyboardIfPresent()
+
+        // Four and a half columns: half a column clear of the fourth arrow and the fifth, as a synthesized drag can
+        // end a point or so off.
+        let travel = 4.5 * Self.columnTravel / terminal.frame.width
         terminal.coordinate(withNormalizedOffset: CGVector(dx: 0.60, dy: 0.50))
             .press(
                 forDuration: 0.55,
                 thenDragTo: terminal.coordinate(
-                    withNormalizedOffset: CGVector(dx: 0.52, dy: 0.50)
+                    withNormalizedOffset: CGVector(dx: 0.60 - travel, dy: 0.50)
                 ),
                 withVelocity: .slow,
                 thenHoldForDuration: 0.90
@@ -2834,12 +5703,15 @@ final class RemuxAppUITests: XCTestCase {
         recordLiveTmuxPaneCaptureExpectation(
             sessionName: sessionName,
             paneIndex: 1,
-            marker: "REMUX_STEER_REPEAT_OK"
+            marker: "REMUX_STEER_OK"
         )
     }
 
-    func testLiveTmuxPrefixEntersCopyModeWhenConfigured() throws {
-        let sessionName = try generatedLiveLatencySessionName("copy-mode")
+    /// Past six rows the arrows repeat while the thumb rests, and turning back stops them at once: the last arrow
+    /// comes well before the thumb lifts a second later, and none goes back up a row the thumb didn't travel.
+    @MainActor
+    func testLiveTerminalFollowRepeatStopsOnTurningBackWhenConfigured() throws {
+        let sessionName = try generatedLiveLatencySessionName("follow-turn")
         defer {
             cleanupGeneratedLiveLatencySessionIfPossible(sessionName)
         }
@@ -2848,7 +5720,157 @@ final class RemuxAppUITests: XCTestCase {
         openFirstSavedSession()
         waitForLiveTerminalReady(timeout: 90)
 
-        sendTerminalCommand("clear; printf 'REMUX_COPY_MODE_READY\\n'")
+        let terminal = app.otherElements["terminal.screen"].firstMatch
+        XCTAssertTrue(terminal.waitForExistence(timeout: 10))
+        sendTerminalCommand(arrowKeyCollector(name: "TURN", passes: "d >= 10 && u + l + r == 0 && span < 2000"))
+        hideKeyboardIfPresent()
+
+        let frame = terminal.frame
+        let start = CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.3)
+        try TouchPath.play(from: start, [
+            .hold(0.6),
+            .move(to: CGPoint(x: start.x, y: start.y + 130), over: 0.4),
+            .hold(1.2),
+            .move(to: CGPoint(x: start.x, y: start.y + 118), over: 0.1),
+            .hold(1.0),
+        ])
+
+        RunLoop.current.run(until: Date().addingTimeInterval(4))
+        recordLiveTmuxPaneCaptureExpectation(
+            sessionName: sessionName,
+            paneIndex: 1,
+            marker: "REMUX_TURN_OK"
+        )
+    }
+
+    /// Within a second of letting go, a touch carries the drag on without the hold; a tap in that second ends it, so
+    /// a drag after the tap sends nothing.
+    @MainActor
+    func testLiveTerminalFollowRegripCarriesOnUntilATapWhenConfigured() throws {
+        let sessionName = try generatedLiveLatencySessionName("follow-regrip")
+        defer {
+            cleanupGeneratedLiveLatencySessionIfPossible(sessionName)
+        }
+
+        try launchLiveSSHAppIfConfigured(traceRuntime: true, sessionNameOverride: sessionName)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 90)
+
+        let terminal = app.otherElements["terminal.screen"].firstMatch
+        XCTAssertTrue(terminal.waitForExistence(timeout: 10))
+        sendTerminalCommand(arrowKeyCollector(name: "REGRIP", passes: "d == 5 && u + l + r == 0"))
+        hideKeyboardIfPresent()
+
+        let frame = terminal.frame
+        let first = CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.35)
+        let second = CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.3)
+        // 3.25 rows with the hold, then 2.25 rows re-gripped without it.
+        try TouchPath.play(from: first, [.hold(0.6), .move(to: CGPoint(x: first.x, y: first.y + 52), over: 0.3)])
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        try TouchPath.play(from: second, [.move(to: CGPoint(x: second.x, y: second.y + 36), over: 0.3)])
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        try TouchPath.play(from: second, [.hold(0.05)])
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        try TouchPath.play(from: second, [.move(to: CGPoint(x: second.x + 40, y: second.y), over: 0.3)])
+
+        RunLoop.current.run(until: Date().addingTimeInterval(4))
+        recordLiveTmuxPaneCaptureExpectation(
+            sessionName: sessionName,
+            paneIndex: 1,
+            marker: "REMUX_REGRIP_OK"
+        )
+    }
+
+    /// Holding the keyboard's space bar and sliding sends arrows the same way. iOS reports a cursor point rather than
+    /// the thumb, so this checks the direction and that the slide steps, not an exact count.
+    @MainActor
+    func testLiveSpaceBarFollowSendsArrowsWhenConfigured() throws {
+        let sessionName = try generatedLiveLatencySessionName("follow-space")
+        defer {
+            cleanupGeneratedLiveLatencySessionIfPossible(sessionName)
+        }
+
+        try launchLiveSSHAppIfConfigured(traceRuntime: true, sessionNameOverride: sessionName)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 90)
+
+        sendTerminalCommand(arrowKeyCollector(name: "SPACE", passes: "r >= 3 && l + u + d == 0"))
+        let space = app.keyboards.keys["space"].firstMatch
+        XCTAssertTrue(space.waitForExistence(timeout: 8))
+        let start = CGPoint(x: space.frame.midX, y: space.frame.midY)
+        try TouchPath.play(from: start, [
+            .hold(1.0),
+            .move(to: CGPoint(x: start.x + 60, y: start.y), over: 0.4),
+            .hold(0.6),
+        ])
+
+        RunLoop.current.run(until: Date().addingTimeInterval(4))
+        recordLiveTmuxPaneCaptureExpectation(
+            sessionName: sessionName,
+            paneIndex: 1,
+            marker: "REMUX_SPACE_OK"
+        )
+    }
+
+    /// The app sends one arrow per this much sideways travel.
+    private static let columnTravel: CGFloat = 7.8
+
+    /// A program for the pane that reads arrow keys for as long as they keep coming and prints a dot for each, as a
+    /// list redraws its selection. When the keys stop it prints REMUX_<name>_D…_U…_L…_R…_SPAN… (milliseconds from the
+    /// first key to the last), and REMUX_<name>_OK when `passes`, a zsh arithmetic test over d, u, l, r and span,
+    /// holds. The typed command stays in the pane the harness checks, so the marker is built at run time and the
+    /// command's own text can't satisfy the check.
+    private func arrowKeyCollector(name: String, passes: String) -> String {
+        let script = [
+            #"zmodload zsh/datetime"#,
+            #"tty=/dev/tty"#,
+            #"saved=$(stty -g <$tty) || exit"#,
+            #"trap "stty $saved <$tty" EXIT"#,
+            #"stty raw -echo <$tty"#,
+            #"d=0 u=0 l=0 r=0 first= last= wait=30"#,
+            #"while :; do chunk=; IFS= read -r -k 3 -t $wait chunk <$tty || break; t=$EPOCHREALTIME; case ${chunk[3]} in A) (( u++ ));; B) (( d++ ));; C) (( r++ ));; D) (( l++ ));; esac; [[ -z $first ]] && first=$t; last=$t; printf . >$tty; wait=2.5; done"#,
+            #"stty $saved <$tty; trap - EXIT"#,
+            #"span=0; [[ -n $first ]] && span=$(( (last - first) * 1000 )); span=${span%.*}"#,
+            "print -r -- REMUX_\(name)_D${d}_U${u}_L${l}_R${r}_SPAN${span}",
+            "if (( \(passes) )); then ok=O; ok+=K; print -r -- REMUX_\(name)_$ok; fi",
+        ].joined(separator: "; ")
+        return "zsh -fc '\(script)'"
+    }
+
+    /// A command that reads `count` keys raw from the terminal and prints REMUX_<name>_<their bytes in hex>_GAP<the
+    /// milliseconds between the last two>, and REMUX_<name>_OK when the bytes are `expectedHex`. The typed command
+    /// stays in the pane the harness checks, so the marker is built at run time and the command's own text can't
+    /// satisfy the check.
+    private func keyByteCollector(name: String, count: Int, expectedHex: String) -> String {
+        let script = [
+            #"zmodload zsh/datetime"#,
+            #"tty=/dev/tty"#,
+            #"saved=$(stty -g <$tty) || exit"#,
+            #"trap "stty $saved <$tty" EXIT"#,
+            #"stty raw -echo <$tty"#,
+            #"hex= n=0 prev= gap=0 wait=30"#,
+            "while (( n < \(count) )); do c=; IFS= read -r -k 1 -t $wait c <$tty || break; t=$EPOCHREALTIME; [[ -n $prev ]] && gap=$(( (t - prev) * 1000 )); prev=$t; hex+=$(printf %02x $(( #c ))); (( n++ )); printf . >$tty; wait=10; done",
+            #"stty $saved <$tty; trap - EXIT"#,
+            #"gap=${gap%.*}"#,
+            "print -r -- REMUX_\(name)_${hex}_GAP${gap}",
+            "if [[ $hex == \(expectedHex) ]]; then ok=O; ok+=K; print -r -- REMUX_\(name)_$ok; fi",
+        ].joined(separator: "; ")
+        return "zsh -fc '\(script)'"
+    }
+
+    /// Ctrl-B is an ordinary key in a tmux session: it reaches the program at once, and Ctrl-B then `[` reaches it as
+    /// those two keys rather than putting the pane in tmux's copy mode, which tmux doesn't draw for Remux.
+    func testLiveTmuxCtrlBReachesProgramWhenConfigured() throws {
+        let sessionName = try generatedLiveLatencySessionName("ctrl-b")
+        defer {
+            cleanupGeneratedLiveLatencySessionIfPossible(sessionName)
+        }
+
+        try launchLiveSSHAppIfConfigured(traceRuntime: true, sessionNameOverride: sessionName)
+        openFirstSavedSession()
+        waitForLiveTerminalReady(timeout: 90)
+
+        sendTerminalCommand(keyByteCollector(name: "CTRLB", count: 4, expectedHex: "025b027a"))
         hideKeyboardIfPresent()
 
         let keyboard = app.buttons["terminal.keyboard"]
@@ -2864,7 +5886,18 @@ final class RemuxAppUITests: XCTestCase {
         app.typeText("[")
         RunLoop.current.run(until: Date().addingTimeInterval(1.5))
 
-        recordLiveTmuxPaneModeExpectation(sessionName: sessionName, paneIndex: 1, expectedInMode: true)
+        // A Ctrl-B on its own, then a key three seconds later: the gap the collector prints is the time between them
+        // arriving.
+        ctrl.tap()
+        waitForLiveTerminalInputReady(timeout: 10)
+        app.typeText("b")
+        RunLoop.current.run(until: Date().addingTimeInterval(3))
+        app.typeText("z")
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
+        attachScreenshot(named: "ctrl-b")
+
+        recordLiveTmuxPaneCaptureExpectation(sessionName: sessionName, paneIndex: 1, marker: "REMUX_CTRLB_OK")
+        recordLiveTmuxPaneModeExpectation(sessionName: sessionName, paneIndex: 1, expectedInMode: false)
     }
 
     func testLiveWarmSSHRootReuseWhenConfigured() throws {
@@ -3264,6 +6297,17 @@ final class RemuxAppUITests: XCTestCase {
         return nil
     }
 
+    /// Whether the terminal holds first responder, as the screen's keyboard marker reports it.
+    private func waitForTerminalFirstResponder(_ expected: Bool, timeout: TimeInterval = 5) -> Bool {
+        let marker = app.otherElements["terminal.keyboard.continuity"]
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if let value = marker.value as? String, value.contains("firstResponder=\(expected);") { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        } while Date() < deadline
+        return false
+    }
+
     private func waitForKeyboardContinuity(
         owner expectedOwner: String,
         timeout: TimeInterval = 3,
@@ -3371,10 +6415,180 @@ final class RemuxAppUITests: XCTestCase {
         }
     }
 
-    private func selectToolbarKey(_ title: String) {
-        let option = app.collectionViews.buttons[title].firstMatch
-        XCTAssertTrue(option.waitForExistence(timeout: 2))
-        option.tap()
+    /// Reads what arrives within a few seconds in raw mode and prints a marker it builds at run time, which the
+    /// harness then finds in the pane. `expected` is a Python bytes literal.
+    private func expectLiveBytes(
+        _ marker: String,
+        _ expected: String,
+        sessionName: String,
+        seconds: Int = 6,
+        then act: () -> Void
+    ) {
+        sendTerminalCommand(
+            "python3 -c 'import os,select,sys,termios,tty; f=sys.stdin.fileno(); o=termios.tcgetattr(f); "
+                + "tty.setraw(f); r=select.select([f],[],[],\(seconds))[0]; b=os.read(f,16) if r else b\"\"; "
+                + "termios.tcsetattr(f,termios.TCSADRAIN,o); "
+                + "print(\"REMUX_\(marker)_\" + (\"OK\" if b==\(expected) else \"BAD_\"+b.hex()))'"
+        )
+        // Raw mode discards what arrived before it, so the key waits until Python has had time to start.
+        RunLoop.current.run(until: Date().addingTimeInterval(2.5))
+        act()
+        RunLoop.current.run(until: Date().addingTimeInterval(Double(seconds) + 0.5))
+        recordLiveTmuxPaneCaptureExpectation(
+            sessionName: sessionName,
+            paneIndex: 1,
+            marker: "REMUX_\(marker)_OK",
+            includingHistory: true
+        )
+    }
+
+    /// Picks a slot's key in Settings › Toolbar Keys: the slot's card opens the panel, or moves it to that slot, and the
+    /// key's tile applies it. `holding` opens that modifier's combinations first; `capitals` shows its capitals.
+    private func chooseToolbarKey(slot: Int, _ savedName: String, holding modifier: String? = nil, capitals: Bool = false) {
+        openToolbarKeyPanel(slot: slot)
+        if let modifier {
+            let combinations = app.buttons["settings.toolbar-keys.combinations.\(modifier)"]
+            XCTAssertTrue(combinations.waitForExistence(timeout: 2), modifier)
+            combinations.tap()
+        }
+        if capitals {
+            let capitalsTile = app.buttons["settings.toolbar-keys.capitals"]
+            XCTAssertTrue(capitalsTile.waitForExistence(timeout: 2))
+            capitalsTile.tap()
+        }
+        let tile = app.buttons["settings.toolbar-keys.choice.\(savedName)"]
+        XCTAssertTrue(tile.waitForExistence(timeout: 2), savedName)
+        tile.tap()
+    }
+
+    /// Saves a slot's character from the panel's Character alert, typed over the character it opens on (`current`,
+    /// empty for a slot that holds none), then closes the panel. `refused`, typed first, must leave the field as it was.
+    private func chooseToolbarCharacter(
+        slot: Int, _ character: String, over current: String = "", refusing refused: String? = nil
+    ) {
+        openToolbarKeyPanel(slot: slot)
+        let tile = app.buttons["settings.toolbar-keys.choice.character"]
+        XCTAssertTrue(tile.waitForExistence(timeout: 2))
+        tile.tap()
+        let alert = app.alerts["Custom Character"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 2))
+        let field = alert.textFields.firstMatch
+        let save = alert.buttons["Set"]
+        XCTAssertTrue(field.waitForExistence(timeout: 2))
+        // An empty field reads as its placeholder.
+        func shows(_ text: String) -> Bool {
+            let expected = text.isEmpty ? (field.placeholderValue ?? "") : text
+            let shown = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", expected), object: field)
+            return XCTWaiter.wait(for: [shown], timeout: 2) == .completed
+        }
+        XCTAssertTrue(shows(current), "the alert opens on \(current.debugDescription)")
+        XCTAssertEqual(save.isEnabled, !current.isEmpty, "Save for \(current.debugDescription)")
+        if let refused {
+            field.typeText(refused)
+            XCTAssertTrue(shows(current), "the field took \(refused.debugDescription)")
+            XCTAssertEqual(save.isEnabled, !current.isEmpty, "Save after \(refused.debugDescription)")
+        }
+        field.typeText(character)
+        XCTAssertTrue(shows(character), "\(character.debugDescription) replaces \(current.debugDescription)")
+        XCTAssertTrue(waitUntil(save, isEnabled: true, timeout: 2), character)
+        save.tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 2))
+        closeToolbarKeyPanel()
+    }
+
+    /// Opens the panel on a slot, or moves it there, and waits until it shows that slot's first page: a page pushed
+    /// for the slot before is left as the panel moves, and its tiles would still be found until then. A card the open
+    /// panel covers is first scrolled clear of it, from the cards still showing above the panel; a card the panel
+    /// opens over must come to rest clear of it by itself.
+    private func openToolbarKeyPanel(slot: Int) {
+        let card = app.buttons["settings.toolbar-keys.slot.\(slot)"]
+        let panel = app.descendants(matching: .any)["settings.toolbar-keys.panel"]
+        let panelClose = app.buttons["settings.toolbar-keys.panel.close"]
+        for _ in 0..<4 where panelClose.exists && card.frame.maxY > panelClose.frame.minY {
+            let grip = app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: app.frame.midX, dy: panelClose.frame.minY - 60))
+            grip.press(forDuration: 0.1, thenDragTo: grip.withOffset(CGVector(dx: 0, dy: -160)))
+        }
+        card.tap()
+        let subtitle = "Page \(slot / 3 + 1) · " + ["First Key", "Second Key", "Third Key"][slot % 3]
+        let panelBar = app.navigationBars.matching(NSPredicate(format: "identifier == %@", "Choose Key")).firstMatch
+        XCTAssertTrue(panelBar.waitForExistence(timeout: 5), "Choose Key")
+        XCTAssertTrue(panelBar.staticTexts[subtitle].waitForExistence(timeout: 5), subtitle)
+        let deadline = Date().addingTimeInterval(3)
+        while card.frame.maxY > panel.frame.minY, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        XCTAssertLessThanOrEqual(card.frame.maxY, panel.frame.minY, "slot \(slot) rests under the panel")
+    }
+
+    private func closeToolbarKeyPanel() {
+        let close = app.buttons["settings.toolbar-keys.panel.close"]
+        guard close.exists else { return }
+        close.tap()
+        XCTAssertFalse(app.descendants(matching: .any)["settings.toolbar-keys.panel"].waitForExistence(timeout: 2))
+    }
+
+    /// Presses the first key for each duration and notes whether Shortcuts opened, closing it again each time.
+    private func sweepFirstKeyHold(_ durations: [Double]) -> [String] {
+        let first = app.buttons["terminal.toolbar-key.0"]
+        var lines: [String] = []
+        for duration in durations {
+            first.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: duration)
+            let opened = app.buttons["terminal.shortcuts.settings"].waitForExistence(timeout: 0.8)
+            lines.append(String(format: "%.2f s: %@", duration, opened ? "opened" : "no"))
+            if opened {
+                app.otherElements["terminal.screen"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
+                _ = app.buttons["terminal.shortcuts.settings"].waitForNonExistence(timeout: 2)
+            } else if first.value as? String == "Armed" {
+                first.tap()
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        }
+        return lines
+    }
+
+    /// How far `element` moves sideways from where it first shows, sampled for `duration` seconds.
+    private func sideTravel(of element: XCUIElement, for duration: TimeInterval) -> CGFloat {
+        var rest: CGFloat?
+        var travel: CGFloat = 0
+        let deadline = Date().addingTimeInterval(duration)
+        while Date() < deadline {
+            guard element.exists else { continue }
+            let x = element.frame.minX
+            if let rest {
+                travel = max(travel, abs(x - rest))
+            } else {
+                rest = x
+            }
+        }
+        XCTAssertNotNil(rest, "\(element) never showed")
+        return travel
+    }
+
+    /// A quick flick from the key's centre. It stops short of the screen's edge: the first key sits near it, and a
+    /// drag that runs off the screen doesn't always reach the scroll view.
+    private func swipeToolbarKeys(from key: XCUIElement, toLeft: Bool) {
+        let start = key.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let distance = toLeft ? min(90, key.frame.midX - 8) : 90
+        let end = start.withOffset(CGVector(dx: toLeft ? -distance : distance, dy: 0))
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+    }
+
+    /// XCUITest counts a key clipped by the key group as hittable, so a key is on show when its centre is
+    /// inside the group.
+    private func isOnShownKeyPage(_ key: XCUIElement) -> Bool {
+        let group = app.scrollViews["terminal.toolbar-keys"]
+        guard key.exists, group.exists else { return false }
+        return group.frame.contains(CGPoint(x: key.frame.midX, y: key.frame.midY))
+    }
+
+    private func waitUntilOnShownPage(_ key: XCUIElement, timeout: TimeInterval = 3) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if isOnShownKeyPage(key) { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        return false
     }
 
     private func launchLiveSSHAppIfConfigured(
@@ -3397,6 +6611,8 @@ final class RemuxAppUITests: XCTestCase {
         if let tmuxExecutablePath = configuration.tmuxExecutablePath {
             app.launchEnvironment["REMUX_DEBUG_TMUX_EXECUTABLE_PATH"] = tmuxExecutablePath
         }
+        app.launchEnvironment["REMUX_DEBUG_HERDR_EXECUTABLE_PATH"] =
+            configuration.herdrExecutablePath ?? "/nonexistent/herdr"
         // XCTest records the launch environment in the result bundle, so the
         // app reads the password or private key from the file itself.
         app.launchEnvironment["REMUX_DEBUG_CREDENTIALS_FILE"] = configurationPath
@@ -3429,7 +6645,6 @@ final class RemuxAppUITests: XCTestCase {
             "GHOSTTY_TRACE_FRAME_COMPLETION",
             "REMUX_DEBUG_LATENCY_PROBE",
             "REMUX_DEBUG_LATENCY_PROBE_DELAY_MS",
-            "REMUX_SCROLL_PRECISE_GAIN",
         ] {
             guard let value = processEnvironment[key] ?? harnessFields?[key] else {
                 continue
@@ -3438,7 +6653,8 @@ final class RemuxAppUITests: XCTestCase {
         }
     }
 
-    private func waitForLiveTerminalReady(timeout: TimeInterval) {
+    /// `expectedHostKey` stands in for the cleanup harness's when the test runs without it.
+    private func waitForLiveTerminalReady(timeout: TimeInterval, expectedHostKey: String? = nil) {
         let deadline = Date().addingTimeInterval(timeout)
         let readyStatus = app.staticTexts["terminal.status.ready"]
         let inheritedReadyStatus = app.staticTexts
@@ -3452,12 +6668,14 @@ final class RemuxAppUITests: XCTestCase {
                 return
             }
 
-            if trustExpectedUnknownLiveHostKeyIfNeeded() {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-                continue
-            }
-
             if failedStatuses.firstMatch.exists {
+                // The host-key panel is a failed status, so it's checked once one is seen: a check made
+                // before can miss a panel that appears just after it.
+                if trustExpectedUnknownLiveHostKeyIfNeeded(expectedHostKey: expectedHostKey)
+                    || startLiveSessionIfNeeded() {
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+                    continue
+                }
                 let messages = failedStatuses.allElementsBoundByIndex
                     .map { $0.label }
                     .filter { !$0.isEmpty }
@@ -3475,10 +6693,22 @@ final class RemuxAppUITests: XCTestCase {
         XCTFail("Timed out waiting for a live SSH terminal to become ready.")
     }
 
-    private func trustExpectedUnknownLiveHostKeyIfNeeded() -> Bool {
+    /// A test's own session doesn't exist until the test starts it: its saved session opens as ended, and Restart
+    /// starts it, once.
+    private func startLiveSessionIfNeeded() -> Bool {
+        guard !startedLiveSession, app.staticTexts["Session Ended"].exists else { return false }
+        // The panel's identifier covers its buttons, so the button is found by its title.
+        let restart = app.buttons["Restart"]
+        guard restart.exists else { return false }
+        restart.tap()
+        startedLiveSession = true
+        return true
+    }
+
+    private func trustExpectedUnknownLiveHostKeyIfNeeded(expectedHostKey: String? = nil) -> Bool {
         let verifyTitle = app.staticTexts["Verify Server"]
         guard verifyTitle.exists else { return false }
-        guard let expectedHostKey = liveCleanupHarnessFieldsIfEnabled()?["expectedHostKey"] else {
+        guard let expectedHostKey = expectedHostKey ?? liveCleanupHarnessFieldsIfEnabled()?["expectedHostKey"] else {
             XCTFail("Live SSH host-key verification requires the cleanup harness's expected host key.")
             return false
         }
@@ -3487,8 +6717,7 @@ final class RemuxAppUITests: XCTestCase {
             .matching(identifier: "terminal.status.failed")
             .allElementsBoundByIndex
             .map { $0.label }
-        let expectedVerification = "Received \(expectedHostKey)"
-        guard failureLabels.contains(expectedVerification) else {
+        guard failureLabels.contains(expectedHostKey) else {
             XCTFail(
                 "Refusing live SSH host trust because Remux did not display the expected fingerprint."
             )
@@ -4012,6 +7241,25 @@ final class RemuxAppUITests: XCTestCase {
         )
     }
 
+    /// Mean luminance of a screenshot, from 0 (black) to 1 (white).
+    private func averageLuminance(_ screenshot: XCUIScreenshot) -> Double? {
+        guard let cgImage = screenshot.image.cgImage,
+              let snapshot = renderedPixels(
+                  cgImage: cgImage,
+                  crop: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height)
+              )
+        else {
+            return nil
+        }
+        var total = 0.0
+        for offset in stride(from: 0, to: snapshot.pixels.count, by: 4) {
+            total += 0.2126 * Double(snapshot.pixels[offset])
+                + 0.7152 * Double(snapshot.pixels[offset + 1])
+                + 0.0722 * Double(snapshot.pixels[offset + 2])
+        }
+        return total / Double(snapshot.width * snapshot.height) / 255
+    }
+
     private func renderedPixels(
         cgImage: CGImage,
         crop: CGRect
@@ -4082,18 +7330,17 @@ final class RemuxAppUITests: XCTestCase {
         typeTextThenReturn("demo", into: app.textFields["connection.username"])
     }
 
-    /// Taps a server form field once a tap can reach it. With the keyboard up,
-    /// a field can sit right at the keyboard's top edge, where the tap lands on
-    /// the keyboard toolbar. A field scrolled off the top is scrolled back by
-    /// the tap itself, which then arrives while the form is still moving and
-    /// only stops the scroll. Either way the field never gets focus.
+    /// Taps a server form field once a tap can reach it. A field scrolled out of
+    /// view is scrolled back by the tap itself, which then arrives while the form
+    /// is still moving and only stops the scroll, so the form is scrolled toward
+    /// the field first and the field left to settle.
     private func tapFormField(_ field: XCUIElement) {
-        if isSoftwareKeyboardOnScreen(app.keyboards.firstMatch) {
-            app.buttons["Done"].firstMatch.tap()
-            XCTAssertNotNil(waitForKeyboardPresence(false, label: "server form keyboard hidden"))
-        }
         if !field.isHittable {
-            app.swipeDown()
+            if field.frame.maxY < app.frame.midY {
+                app.swipeDown()
+            } else {
+                app.swipeUp()
+            }
         }
         XCTAssertTrue(waitForElementToSettle(field), "\(field) kept moving.")
         field.tap()
@@ -4564,9 +7811,11 @@ final class RemuxAppUITests: XCTestCase {
         XCTAssertFalse(paneIdentifier.isEmpty)
 
         tile.press(forDuration: 1.0)
+        XCTAssertFalse(app.buttons["Rename"].exists, "tmux panes offer Close only.")
+        attachScreenshot(named: "tmux-pane-close-menu")
         tapPickerButton(
             identifier: "terminal.pane.remove.\(paneIdentifier)",
-            fallbackLabel: "Remove Pane"
+            fallbackLabel: "Close"
         )
     }
 
@@ -4580,12 +7829,17 @@ final class RemuxAppUITests: XCTestCase {
         let tile = app.buttons[tileIdentifier]
         XCTAssertTrue(tile.waitForExistence(timeout: 5), "Missing picker tile \(tileIdentifier)")
         tile.press(forDuration: 1.0)
-
+        XCTAssertFalse(app.buttons["Rename"].exists, "tmux windows offer Close only.")
+        attachScreenshot(named: "tmux-window-close-menu")
         tapPickerButton(identifier: actionIdentifier, fallbackLabel: actionLabel)
         tapPickerButton(identifier: confirmIdentifier, fallbackLabel: confirmLabel)
     }
 
-    private func sendTerminalCommand(_ command: String) {
+    /// Types a command and Return. The live server's shell can be the developer's own, so the command starts with a
+    /// space, which a shell that ignores such commands keeps out of its history: otherwise every test command lands
+    /// there and comes back as a suggestion while later tests type. A test that recalls a command with the arrow keys
+    /// keeps it in history, as a left-out command would leave the arrows to recall one of the developer's.
+    private func sendTerminalCommand(_ command: String, keepingInHistory: Bool = false) {
         waitForLiveTerminalInputReady(timeout: 10)
 
         if !app.keyboards.firstMatch.exists {
@@ -4595,7 +7849,7 @@ final class RemuxAppUITests: XCTestCase {
             XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 8))
         }
 
-        app.typeText("\(command)\n")
+        app.typeText("\(keepingInHistory ? "" : " ")\(command)\n")
     }
 
     private func hideKeyboardIfPresent() {

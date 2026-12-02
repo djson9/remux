@@ -5,7 +5,7 @@ import UIKit
 
 enum RemuxConnectionTimeouts {
     static let terminalSSHConnect: TimeAmount = .seconds(10)
-    static let tailscaleSSHAuthentication: TimeAmount = .minutes(5)
+    static let tailscaleSSHVerification: TimeAmount = .minutes(5)
     static let publicKeyInstallSSHConnect: TimeAmount = .seconds(10)
     static let tmuxControlNoResponse: TimeAmount = .seconds(15)
     static let sftpSSHConnect: TimeAmount = .seconds(15)
@@ -25,7 +25,7 @@ enum SSHAccessVerificationError: Error, Equatable, LocalizedError {
 
 struct RemuxAppDependencies: Sendable {
     private struct TailscaleSSHCheckConfiguration {
-        let authenticationTimeout: TimeAmount
+        let verificationTimeout: TimeAmount
         let onEvent: (@Sendable (TailscaleSSHCheckEvent) -> Void)?
     }
 
@@ -35,7 +35,12 @@ struct RemuxAppDependencies: Sendable {
     let credentialStore: any SSHCredentialStore
     let trustedHostStore: TrustedHostStore
     let publicKeyInstaller: SSHPublicKeyInstaller
+    /// The zooms Remux made on Herdr servers, which a session's end takes off, kept by one session model at
+    /// a time.
+    let herdrZoomKeepers: HerdrZoomKeepers
     private let sshRootService: RemuxSSHRootService
+    /// The SFTP sessions previews and attachments share, one per server transfer connection.
+    private let sftpSessions: RemuxTransferSFTPSessions
     private let transportFactory: @Sendable (
         _ target: SessionTarget,
         _ trustedHostStore: TrustedHostStore,
@@ -46,21 +51,41 @@ struct RemuxAppDependencies: Sendable {
         _ trustedHostStore: TrustedHostStore,
         _ sshRootService: RemuxSSHRootService
     ) async -> Void
+    private let sshConnectionChecker: @Sendable (
+        _ reason: String,
+        _ sshRootService: RemuxSSHRootService
+    ) async -> Void
     private let attachmentTransferServiceFactory: @Sendable (
         _ target: SessionTarget,
         _ trustedHostStore: TrustedHostStore,
         _ sshRootService: RemuxSSHRootService
     ) -> any GhosttyAttachmentTransferService
+    private let terminalPreviewClientFactory: @Sendable (
+        _ target: SessionTarget,
+        _ trustedHostStore: TrustedHostStore,
+        _ sshRootService: RemuxSSHRootService
+    ) -> TerminalPreviewClient?
     private let tmuxSessionDiscoverer: @Sendable (
         _ target: SessionTarget,
         _ trustedHostStore: TrustedHostStore,
         _ sshRootService: RemuxSSHRootService
-    ) async throws -> [String]
+    ) async throws -> SessionListing
+    private let herdrSessionDiscoverer: @Sendable (
+        _ target: SessionTarget,
+        _ trustedHostStore: TrustedHostStore,
+        _ sshRootService: RemuxSSHRootService
+    ) async throws -> SessionListing
     private let sshAccessVerifier: @Sendable (
         _ target: SessionTarget,
         _ trustedHostStore: TrustedHostStore,
         _ sshRootService: RemuxSSHRootService
     ) async throws -> Void
+    private let herdrBridgeOpener: @Sendable (
+        _ target: SessionTarget,
+        _ kind: HerdrBridgeKind,
+        _ trustedHostStore: TrustedHostStore,
+        _ sshRootService: RemuxSSHRootService
+    ) async throws -> any HerdrBridgeTransport
     private let debugConnectionSeeder: @Sendable (
         _ profileRepository: any ConnectionProfileRepository,
         _ credentialStore: any SSHCredentialStore
@@ -73,7 +98,9 @@ struct RemuxAppDependencies: Sendable {
         credentialStore: any SSHCredentialStore,
         trustedHostStore: TrustedHostStore,
         publicKeyInstaller: SSHPublicKeyInstaller,
+        herdrOwnedZoomStore: any HerdrOwnedZoomStore = InMemoryHerdrOwnedZoomStore(),
         sshRootService: RemuxSSHRootService = RemuxSSHRootService(),
+        sftpSessions: RemuxTransferSFTPSessions = RemuxTransferSFTPSessions(),
         transportFactory: @escaping @Sendable (
             _ target: SessionTarget,
             _ trustedHostStore: TrustedHostStore,
@@ -84,21 +111,43 @@ struct RemuxAppDependencies: Sendable {
             _ trustedHostStore: TrustedHostStore,
             _ sshRootService: RemuxSSHRootService
         ) async -> Void = RemuxAppDependencies.liveSSHConnectionPrewarmer,
-        attachmentTransferServiceFactory: @escaping @Sendable (
+        sshConnectionChecker: @escaping @Sendable (
+            _ reason: String,
+            _ sshRootService: RemuxSSHRootService
+        ) async -> Void = { reason, sshRootService in await sshRootService.checkConnections(reason: reason) },
+        // nil: the live service, on `sftpSessions`.
+        attachmentTransferServiceFactory: (@Sendable (
             _ target: SessionTarget,
             _ trustedHostStore: TrustedHostStore,
             _ sshRootService: RemuxSSHRootService
-        ) -> any GhosttyAttachmentTransferService = RemuxAppDependencies.liveAttachmentTransferService,
+        ) -> any GhosttyAttachmentTransferService)? = nil,
+        // nil: the live client, on `sftpSessions`.
+        terminalPreviewClientFactory: (@Sendable (
+            _ target: SessionTarget,
+            _ trustedHostStore: TrustedHostStore,
+            _ sshRootService: RemuxSSHRootService
+        ) -> TerminalPreviewClient?)? = nil,
         tmuxSessionDiscoverer: @escaping @Sendable (
             _ target: SessionTarget,
             _ trustedHostStore: TrustedHostStore,
             _ sshRootService: RemuxSSHRootService
-        ) async throws -> [String] = RemuxAppDependencies.liveTmuxSessionDiscoverer,
+        ) async throws -> SessionListing = RemuxAppDependencies.liveTmuxSessionDiscoverer,
+        herdrSessionDiscoverer: @escaping @Sendable (
+            _ target: SessionTarget,
+            _ trustedHostStore: TrustedHostStore,
+            _ sshRootService: RemuxSSHRootService
+        ) async throws -> SessionListing = RemuxAppDependencies.liveHerdrSessionDiscoverer,
         sshAccessVerifier: @escaping @Sendable (
             _ target: SessionTarget,
             _ trustedHostStore: TrustedHostStore,
             _ sshRootService: RemuxSSHRootService
         ) async throws -> Void = RemuxAppDependencies.liveSSHAccessVerifier,
+        herdrBridgeOpener: @escaping @Sendable (
+            _ target: SessionTarget,
+            _ kind: HerdrBridgeKind,
+            _ trustedHostStore: TrustedHostStore,
+            _ sshRootService: RemuxSSHRootService
+        ) async throws -> any HerdrBridgeTransport = RemuxAppDependencies.liveHerdrBridgeOpener,
         debugConnectionSeeder: @escaping @Sendable (
             _ profileRepository: any ConnectionProfileRepository,
             _ credentialStore: any SSHCredentialStore
@@ -110,12 +159,32 @@ struct RemuxAppDependencies: Sendable {
         self.credentialStore = credentialStore
         self.trustedHostStore = trustedHostStore
         self.publicKeyInstaller = publicKeyInstaller
+        self.herdrZoomKeepers = HerdrZoomKeepers(store: herdrOwnedZoomStore)
         self.sshRootService = sshRootService
+        self.sftpSessions = sftpSessions
         self.transportFactory = transportFactory
         self.sshConnectionPrewarmer = sshConnectionPrewarmer
-        self.attachmentTransferServiceFactory = attachmentTransferServiceFactory
+        self.sshConnectionChecker = sshConnectionChecker
+        self.attachmentTransferServiceFactory = attachmentTransferServiceFactory ?? { target, trustedHostStore, sshRootService in
+            Self.liveAttachmentTransferService(
+                target: target,
+                trustedHostStore: trustedHostStore,
+                sshRootService: sshRootService,
+                sftpSessions: sftpSessions
+            )
+        }
+        self.terminalPreviewClientFactory = terminalPreviewClientFactory ?? { target, trustedHostStore, sshRootService in
+            Self.liveTerminalPreviewClient(
+                target: target,
+                trustedHostStore: trustedHostStore,
+                sshRootService: sshRootService,
+                sftpSessions: sftpSessions
+            )
+        }
         self.tmuxSessionDiscoverer = tmuxSessionDiscoverer
+        self.herdrSessionDiscoverer = herdrSessionDiscoverer
         self.sshAccessVerifier = sshAccessVerifier
+        self.herdrBridgeOpener = herdrBridgeOpener
         self.debugConnectionSeeder = debugConnectionSeeder
     }
 
@@ -165,7 +234,8 @@ struct RemuxAppDependencies: Sendable {
             trustedHostStore: trustedHostStore,
             publicKeyInstaller: try SSHPublicKeyInstaller(
                 trustedHostStore: trustedHostStore
-            )
+            ),
+            herdrOwnedZoomStore: FileBackedHerdrOwnedZoomStore(rootURL: root)
         )
     }
 
@@ -196,12 +266,26 @@ struct RemuxAppDependencies: Sendable {
         await sshConnectionPrewarmer(target, trustedHostStore, sshRootService)
     }
 
+    /// Checks that every open server connection still answers, closing the dead ones so their sessions reconnect.
+    func checkSSHConnections(reason: String) async {
+        await sshConnectionChecker(reason, sshRootService)
+    }
+
     func makeAttachmentTransferService(for target: SessionTarget) -> any GhosttyAttachmentTransferService {
         attachmentTransferServiceFactory(target, trustedHostStore, sshRootService)
     }
 
-    func discoverTmuxSessions(for target: SessionTarget) async throws -> [String] {
+    /// Previews of the target server's files and local web pages, whichever backend its session runs.
+    func makeTerminalPreviewClient(for target: SessionTarget) -> TerminalPreviewClient? {
+        terminalPreviewClientFactory(target, trustedHostStore, sshRootService)
+    }
+
+    func discoverTmuxSessions(for target: SessionTarget) async throws -> SessionListing {
         try await tmuxSessionDiscoverer(target, trustedHostStore, sshRootService)
+    }
+
+    func discoverHerdrSessions(for target: SessionTarget) async throws -> SessionListing {
+        try await herdrSessionDiscoverer(target, trustedHostStore, sshRootService)
     }
 
     /// Checks that Remux can sign in to the server and run a command, without
@@ -210,8 +294,15 @@ struct RemuxAppDependencies: Sendable {
         try await sshAccessVerifier(target, trustedHostStore, sshRootService)
     }
 
+    /// Opens a bridge of `kind` to the target's Herdr session.
+    func openHerdrBridge(for target: SessionTarget, kind: HerdrBridgeKind) async throws -> any HerdrBridgeTransport {
+        try await herdrBridgeOpener(target, kind, trustedHostStore, sshRootService)
+    }
+
     func closeIdleSSHConnections(forServerID serverID: SavedServer.ID) {
-        Task {
+        Task { [sftpSessions, sshRootService] in
+            // An open SFTP session holds its connection, so it closes first.
+            await sftpSessions.closeIdleSessions { $0.serverID == serverID }
             await sshRootService.closeIdleConnections(forServerID: serverID)
         }
     }
@@ -271,25 +362,28 @@ struct RemuxAppDependencies: Sendable {
         return SSHTmuxControlConfiguration(
             host: target.server.host,
             port: target.server.port,
-            authenticationMethod: {
-                try SSHAuthenticationMethodFactory.make(
+            prepareAuthentication: {
+                try SSHAuthenticationMethodFactory.prepare(
                     username: target.sshAuth.username,
                     credential: target.sshAuth.credential
                 )
             },
             hostKeyValidator: trustedHostStore.validator(for: target.server),
             connectTimeout: RemuxConnectionTimeouts.terminalSSHConnect,
-            authenticationTimeout: tailscaleSSHCheck?.authenticationTimeout,
+            verificationTimeout: tailscaleSSHCheck?.verificationTimeout,
             onTailscaleSSHCheck: tailscaleSSHCheck?.onEvent,
             controlNoResponseTimeout: RemuxConnectionTimeouts.tmuxControlNoResponse,
             tmuxExecutable: target.server.tmuxExecutablePath ?? "tmux",
             sessionName: target.workspace.sessionName,
+            sessionOpening: target.opening,
             traceFlowID: traceFlowID,
-            sshRootKey: RemuxSSHRootKey(target: target)
+            sshRootKey: RemuxSSHRootKey(target: target, purpose: .interactive)
         )
     }
 
-    static func attachmentSSHRootConfiguration(
+    /// The SSH root for moving a server's files and page traffic, which allows a slower connect than a
+    /// terminal's.
+    static func transferSSHRootConfiguration(
         for target: SessionTarget,
         trustedHostStore: TrustedHostStore,
         tailscaleSSHCheckChallengeBroker: TailscaleSSHCheckChallengeBroker? = nil
@@ -305,27 +399,59 @@ struct RemuxAppDependencies: Sendable {
     private static func liveAttachmentTransferService(
         target: SessionTarget,
         trustedHostStore: TrustedHostStore,
-        sshRootService: RemuxSSHRootService
+        sshRootService: RemuxSSHRootService,
+        sftpSessions: RemuxTransferSFTPSessions
     ) -> any GhosttyAttachmentTransferService {
-        let rootConfiguration = attachmentSSHRootConfiguration(
+        let rootConfiguration = transferSSHRootConfiguration(
             for: target,
             trustedHostStore: trustedHostStore,
             tailscaleSSHCheckChallengeBroker: sshRootService.tailscaleSSHCheckChallengeBroker
         )
         let provider = RemuxCitadelSFTPClientProvider(
             sshRootService: sshRootService,
-            rootKey: RemuxSSHRootKey(target: target),
+            sessions: sftpSessions,
+            rootKey: RemuxSSHRootKey(target: target, purpose: .transfer),
             rootConfiguration: rootConfiguration,
             operationTimeout: RemuxConnectionTimeouts.sftpOperation
         )
         return GhosttyAttachmentSFTPClientProviderTransferService(provider: provider)
     }
 
+    /// Previews share the server's transfer connection and its SFTP session with attachments: a file while it
+    /// downloads, a page while it is open. Terminal traffic stays on the interactive connection.
+    private static func liveTerminalPreviewClient(
+        target: SessionTarget,
+        trustedHostStore: TrustedHostStore,
+        sshRootService: RemuxSSHRootService,
+        sftpSessions: RemuxTransferSFTPSessions
+    ) -> TerminalPreviewClient? {
+        let rootKey = RemuxSSHRootKey(target: target, purpose: .transfer)
+        let rootConfiguration = transferSSHRootConfiguration(
+            for: target,
+            trustedHostStore: trustedHostStore,
+            tailscaleSSHCheckChallengeBroker: sshRootService.tailscaleSSHCheckChallengeBroker
+        )
+        return TerminalPreviewClient(
+            sftpProvider: RemuxCitadelSFTPClientProvider(
+                sshRootService: sshRootService,
+                sessions: sftpSessions,
+                rootKey: rootKey,
+                rootConfiguration: rootConfiguration,
+                operationTimeout: RemuxConnectionTimeouts.sftpOperation
+            ),
+            liveForwardProvider: RemuxPooledLiveForwardProvider(
+                sshRootService: sshRootService,
+                rootKey: rootKey,
+                rootConfiguration: rootConfiguration
+            )
+        )
+    }
+
     private static func liveTmuxSessionDiscoverer(
         target: SessionTarget,
         trustedHostStore: TrustedHostStore,
         sshRootService: RemuxSSHRootService
-    ) async throws -> [String] {
+    ) async throws -> SessionListing {
         try await withClaimedSSHRoot(
             for: target,
             trustedHostStore: trustedHostStore,
@@ -334,6 +460,24 @@ struct RemuxAppDependencies: Sendable {
             try await TmuxSessionDiscovery.discover(
                 using: claimedRoot,
                 tmuxExecutable: configuration.tmuxExecutable,
+                trace: trace
+            )
+        }
+    }
+
+    private static func liveHerdrSessionDiscoverer(
+        target: SessionTarget,
+        trustedHostStore: TrustedHostStore,
+        sshRootService: RemuxSSHRootService
+    ) async throws -> SessionListing {
+        try await withClaimedSSHRoot(
+            for: target,
+            trustedHostStore: trustedHostStore,
+            sshRootService: sshRootService
+        ) { claimedRoot, _, trace in
+            try await HerdrSessionDiscovery.discover(
+                using: claimedRoot,
+                herdrExecutable: target.server.herdrExecutablePath ?? "herdr",
                 trace: trace
             )
         }
@@ -359,6 +503,50 @@ struct RemuxAppDependencies: Sendable {
                 throw SSHAccessVerificationError.commandFailed(status: result.exitStatus)
             }
         }
+    }
+
+    /// Claims the server's pooled SSH connection, as a tmux session does, and runs the bridge on it; the
+    /// bridge gives the connection back when it closes. An opening cancelled before the bridge runs gives
+    /// it back at once.
+    private static func liveHerdrBridgeOpener(
+        target: SessionTarget,
+        kind: HerdrBridgeKind,
+        trustedHostStore: TrustedHostStore,
+        sshRootService: RemuxSSHRootService
+    ) async throws -> any HerdrBridgeTransport {
+        let trace = RemuxTransportStartupTrace(flowID: "session.open.\(target.workspace.id.uuidString)")
+        let preparedRoot = await sshRootService.preparedRoot(
+            for: RemuxSSHRootKey(target: target, purpose: .interactive),
+            configuration: sshRootConfiguration(
+                for: target,
+                trustedHostStore: trustedHostStore,
+                tailscaleSSHCheckChallengeBroker: sshRootService.tailscaleSSHCheckChallengeBroker,
+                connectTimeout: RemuxConnectionTimeouts.terminalSSHConnect
+            ),
+            trace: trace
+        )
+        let claimedRoot: RemuxSSHClaimedRoot
+        do {
+            let sshRoot = try await trace.stage("sshRoot.ready") {
+                try await preparedRoot.sshRoot()
+            }
+            try Task.checkCancellation()
+            claimedRoot = try await preparedRoot.claim(sshRoot, trace: trace)
+        } catch {
+            await preparedRoot.cancelAndCleanup()
+            throw error
+        }
+        guard !Task.isCancelled else {
+            await claimedRoot.release(.reusable)
+            throw CancellationError()
+        }
+        return try await HerdrSSHBridge.open(
+            using: claimedRoot,
+            herdrExecutable: target.server.herdrExecutablePath ?? "herdr",
+            session: target.workspace.sessionName,
+            kind: kind,
+            trace: trace
+        )
     }
 
     /// Connects, verifies the host key and authenticates through a prepared
@@ -416,15 +604,15 @@ struct RemuxAppDependencies: Sendable {
         return RemuxSSHRootConfiguration(
             host: target.server.host,
             port: target.server.port,
-            authenticationMethod: {
-                try SSHAuthenticationMethodFactory.make(
+            prepareAuthentication: {
+                try SSHAuthenticationMethodFactory.prepare(
                     username: target.sshAuth.username,
                     credential: target.sshAuth.credential
                 )
             },
             hostKeyValidator: trustedHostStore.validator(for: target.server),
             connectTimeout: connectTimeout,
-            authenticationTimeout: tailscaleSSHCheck?.authenticationTimeout,
+            verificationTimeout: tailscaleSSHCheck?.verificationTimeout,
             onTailscaleSSHCheck: tailscaleSSHCheck?.onEvent
         )
     }
@@ -445,7 +633,7 @@ struct RemuxAppDependencies: Sendable {
         }
 
         return TailscaleSSHCheckConfiguration(
-            authenticationTimeout: RemuxConnectionTimeouts.tailscaleSSHAuthentication,
+            verificationTimeout: RemuxConnectionTimeouts.tailscaleSSHVerification,
             onEvent: onEvent
         )
     }
@@ -505,14 +693,6 @@ struct RemuxAppDependencies: Sendable {
         let simulatesMissingTmux = ProcessInfo.processInfo.environment[
             "REMUX_UI_TEST_TMUX_MISSING"
         ] == "1"
-        let reorderServer = ProcessInfo.processInfo.environment["REMUX_UI_TEST_REORDER_WINDOWS"] == "1"
-            ? WindowReorderUITestServer() : nil
-        let reorderResponder: (@Sendable (Data) async -> Data)?
-        if let reorderServer {
-            reorderResponder = { data in await reorderServer.respond(to: data) }
-        } else {
-            reorderResponder = nil
-        }
 
         return RemuxAppDependencies(
             profileRepository: InMemoryConnectionProfileRepository(),
@@ -534,12 +714,13 @@ struct RemuxAppDependencies: Sendable {
             ),
             transportFactory: { _, _, _ in
                 DeterministicTmuxControlTransport(
-                    chunks: uiTestingTransportChunks(windowCount: reorderServer == nil ? 1 : 3),
-                    responder: reorderResponder
+                    chunks: uiTestingTransportChunks()
                 )
             },
             sshConnectionPrewarmer: { _, _, _ in
             },
+            // The simulated server has no files to preview.
+            terminalPreviewClientFactory: { _, _, _ in nil },
             // UI tests reach no real server: discovery and verification
             // answer like a server that signs in and whose tmux has only the
             // seeded session, if any.
@@ -549,17 +730,17 @@ struct RemuxAppDependencies: Sendable {
                         tailscaleSSHCheckChallenge,
                         sshRootService: sshRootService
                     )
-                    return []
+                    return uiTestingTmuxListing(sessionNames: [])
                 }
                 if simulatesMissingTmux {
-                    // What the discovery script reports when tmux isn't found.
-                    let executable = target.server.tmuxExecutablePath ?? "tmux"
-                    throw TmuxSessionDiscoveryError.remoteExit(
-                        status: 127,
-                        stderr: "\(SSHTmuxControlCommandBuilder.tmuxNotFoundMarker): \(executable)\n"
-                    )
+                    throw RemoteProgramFailure.notFound
                 }
-                return DebugConnectionProfileSeeder.seededSessionName().map { [$0] } ?? []
+                return uiTestingTmuxListing(
+                    sessionNames: DebugConnectionProfileSeeder.seededSessionName().map { [$0] } ?? []
+                )
+            },
+            herdrSessionDiscoverer: { _, _, _ in
+                throw RemoteProgramFailure.notFound
             },
             sshAccessVerifier: { target, _, sshRootService in
                 if target.sshAuth.credential == .none, let tailscaleSSHCheckChallenge {
@@ -568,8 +749,30 @@ struct RemuxAppDependencies: Sendable {
                         sshRootService: sshRootService
                     )
                 }
+            },
+            // The simulated server has no Herdr, as its discovery reports. Like the live bridge, the channel
+            // opens and its first read reports it.
+            herdrBridgeOpener: { _, _, _, _ in
+                UITestingMissingHerdrBridge()
             }
         )
+    }
+
+    private static func uiTestingTmuxListing(sessionNames: [String]) -> SessionListing {
+        SessionListing(
+            executablePath: "/usr/bin/tmux",
+            sessions: sessionNames.map { DiscoveredSession(name: $0, isRunning: true) }
+        )
+    }
+
+    private struct UITestingMissingHerdrBridge: HerdrBridgeTransport {
+        func read() async throws -> [UInt8]? {
+            throw HerdrBridgeError.program(.notFound)
+        }
+
+        func write(_ bytes: [UInt8]) async throws {}
+
+        func close(_ cause: HerdrBridgeCloseCause) async {}
     }
 
     /// Presents `challenge` as the server's Tailscale SSH check and waits
@@ -595,24 +798,32 @@ struct RemuxAppDependencies: Sendable {
         }
     }
 
-    private static func uiTestingTransportChunks(windowCount: Int = 1) -> [Data] {
+    private static func uiTestingTransportChunks() -> [Data] {
         guard ProcessInfo.processInfo.environment["REMUX_UI_TEST_INPUT_READY"] == "1" else {
             return []
         }
+        return [uiTestingTmuxTranscript()]
+    }
 
-        // Answers GhosttyKit's `list-panes -s -F` request. The line needs every
-        // field of that format, through pane_current_command and
-        // pane_current_path, or the client rejects the attach.
-        let paneState = (0..<windowCount).map { WindowReorderUITestServer.paneState($0) }.joined()
-        let window = (0..<windowCount).map { WindowReorderUITestServer.windowRecord($0) }.joined()
-        let sessionName = DebugConnectionProfileSeeder.seededSessionName() ?? "main"
-        let transcript = "%begin 1 1 0\n%end 1 1 0\n%session-changed $42 \(sessionName)\n"
+    /// What the simulated server's tmux sends an attaching client with one
+    /// pane, at a prompt.
+    static func uiTestingTmuxTranscript() -> Data {
+        // tmux answers commands in the order they are sent: the version,
+        // refresh-client, list-windows, the session controller's zoom-marks
+        // query (its topology callback sends it ahead of the panes' loading),
+        // then GhosttyKit's `list-panes -s -F` and its four captures. The pane
+        // line needs every field of that format, through pane_current_command
+        // and pane_current_path, or the client rejects the attach.
+        let paneState = "%0;83;44;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;0;0;43;8,16;VT10x;zsh;/home/demo\n"
+        let window = "$42 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 window-0\n"
+        let transcript = "%begin 1 1 0\n%end 1 1 0\n%session-changed $42 main\n"
             + "%begin 2 2 1\n3.1\n%end 2 2 1\n"
             + "%begin 3 3 1\n%end 3 3 1\n"
             + "%begin 4 4 1\n\(window)%end 4 4 1\n"
-            + "%begin 5 5 1\n\(paneState)%end 5 5 1\n"
-            + (6...(5 + windowCount * 4)).map { "%begin \($0) \($0) 1\n%end \($0) \($0) 1\n" }.joined()
-        return [Data(transcript.utf8)]
+            + "%begin 5 5 1\n@0 0 \n%end 5 5 1\n"
+            + "%begin 6 6 1\n\(paneState)%end 6 6 1\n"
+            + (7...10).map { "%begin \($0) \($0) 1\n%end \($0) \($0) 1\n" }.joined()
+        return Data(transcript.utf8)
     }
 #endif
 
@@ -642,81 +853,6 @@ struct RemuxAppDependencies: Sendable {
 }
 
 #if DEBUG || REMUX_LIVE_UI_TESTING
-/// A responding server for the window drag UI check. Other simulator fixtures
-/// keep their existing deterministic, read-only transcript.
-private actor WindowReorderUITestServer {
-    private var order = [0, 1, 2]
-    private var names: [Int: String] = [:]
-    private var activeWindow = 0
-    private var commandNumber = 1 // The initial attach block is not a command.
-
-    static func paneState(_ id: Int) -> String {
-        "%\(id);83;44;0;0;1;;;;0;4294967295;4294967295;0;1;0;0;0;0;0;0;0;0;;;0;0;43;8,16;zsh;/home/demo\n"
-    }
-
-    static func windowRecord(_ id: Int, name: String? = nil, activeWindow: Int = 0) -> String {
-        let layout = String(format: "%04x,83x44,0,0,%d", 0xb7dd + id, id)
-        return "$42 @\(id) \(id == activeWindow ? 1 : 0) %\(id) 83 44 \(layout) \(layout) \(name ?? "window-\(id)")\n"
-    }
-
-    func respond(to data: Data) -> Data {
-        var reply = ""
-        var reordered = false
-        var notifications = ""
-        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
-            for command in line.components(separatedBy: " ; ") {
-                commandNumber += 1
-                // The initial three-window transcript already answers these.
-                guard commandNumber > 17 else { continue }
-                var body = ""
-                var failed = false
-                if command.hasPrefix("swap-window ") {
-                    let args = command.split(separator: " ").map(String.init)
-                    if let sourceFlag = args.firstIndex(of: "-s"),
-                       let targetFlag = args.firstIndex(of: "-t"),
-                       let source = Int(args[sourceFlag + 1].dropFirst()),
-                       let target = Int(args[targetFlag + 1].dropFirst()),
-                       let sourceIndex = order.firstIndex(of: source),
-                       let targetIndex = order.firstIndex(of: target), source != target {
-                        order.swapAt(sourceIndex, targetIndex)
-                        reordered = true
-                    }
-                } else if command.hasPrefix("select-window -t @"),
-                          let id = Int(command.split(separator: " ").last!.dropFirst()), order.contains(id) {
-                    activeWindow = id
-                    notifications += "%session-window-changed $42 @\(id)\n"
-                } else if command.hasPrefix("list-panes -t ") {
-                    if command.contains("'ui-test:2.0'") || command.contains("'=ui-test:@2.%2'") {
-                        body = "ui-test\t@2\t%2\t0\t1\n"
-                    } else {
-                        failed = true
-                        body = "can't find pane\n"
-                    }
-                } else if command.hasPrefix("rename-window -t @") {
-                    let fields = command.split(separator: " ", maxSplits: 4)
-                    if fields.count == 5, let id = Int(fields[2].dropFirst()), order.contains(id) {
-                        let name = String(fields[4].dropFirst().dropLast())
-                            .replacingOccurrences(of: "'\\''", with: "'")
-                            .replacingOccurrences(of: "##", with: "#")
-                        names[id] = name
-                        notifications += "%window-renamed @\(id) \(name)\n"
-                    }
-                } else if command == "list-windows -F '#{window_id}'" {
-                    body = order.map { "@\($0)\n" }.joined()
-                } else if command.hasPrefix("list-windows "), command.contains("#{session_id}") {
-                    body = order.map { Self.windowRecord($0, name: names[$0], activeWindow: activeWindow) }.joined()
-                } else if command.hasPrefix("list-panes -s ") {
-                    body = order.map(Self.paneState).joined()
-                }
-                reply += "%begin \(commandNumber) \(commandNumber) 1\n\(body)%\(failed ? "error" : "end") \(commandNumber) \(commandNumber) 1\n"
-            }
-        }
-        if reordered { reply += "%session-window-changed $42 @0\n" }
-        reply += notifications
-        return Data(reply.utf8)
-    }
-}
-
 private actor InMemoryConnectionProfileRepository: ConnectionProfileRepository {
     private var servers: [SavedServer] = []
     private var workspaces: [SavedWorkspace] = []

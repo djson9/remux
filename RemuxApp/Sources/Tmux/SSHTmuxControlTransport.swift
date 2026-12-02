@@ -7,15 +7,15 @@ import NIOConcurrencyHelpers
 struct SSHTmuxControlConfiguration: Sendable {
     let host: String
     let port: Int
-    let authenticationMethod: @Sendable () throws -> SSHAuthenticationMethod
+    let prepareAuthentication: @Sendable () throws -> SSHPreparedAuthentication
     let hostKeyValidator: SSHHostKeyValidator
     let connectTimeout: TimeAmount
-    let authenticationTimeout: TimeAmount?
+    let verificationTimeout: TimeAmount?
     let onTailscaleSSHCheck: (@Sendable (TailscaleSSHCheckEvent) -> Void)?
     let controlNoResponseTimeout: TimeAmount
-    let sftpOperationTimeout: TimeAmount
     let tmuxExecutable: String
     let sessionName: String
+    let sessionOpening: SessionOpening
     let initialViewport: TmuxControlViewport
     let traceFlowID: String?
     let sshRootKey: RemuxSSHRootKey?
@@ -23,30 +23,30 @@ struct SSHTmuxControlConfiguration: Sendable {
     init(
         host: String,
         port: Int = 22,
-        authenticationMethod: @escaping @Sendable () throws -> SSHAuthenticationMethod,
+        prepareAuthentication: @escaping @Sendable () throws -> SSHPreparedAuthentication,
         hostKeyValidator: SSHHostKeyValidator,
         connectTimeout: TimeAmount = .seconds(30),
-        authenticationTimeout: TimeAmount? = nil,
+        verificationTimeout: TimeAmount? = nil,
         onTailscaleSSHCheck: (@Sendable (TailscaleSSHCheckEvent) -> Void)? = nil,
         controlNoResponseTimeout: TimeAmount = .seconds(15),
-        sftpOperationTimeout: TimeAmount = .seconds(15),
         tmuxExecutable: String = "tmux",
         sessionName: String,
+        sessionOpening: SessionOpening = .attach,
         initialViewport: TmuxControlViewport = .default,
         traceFlowID: String? = nil,
         sshRootKey: RemuxSSHRootKey? = nil
     ) {
         self.host = host
         self.port = port
-        self.authenticationMethod = authenticationMethod
+        self.prepareAuthentication = prepareAuthentication
         self.hostKeyValidator = hostKeyValidator
         self.connectTimeout = connectTimeout
-        self.authenticationTimeout = authenticationTimeout
+        self.verificationTimeout = verificationTimeout
         self.onTailscaleSSHCheck = onTailscaleSSHCheck
         self.controlNoResponseTimeout = controlNoResponseTimeout
-        self.sftpOperationTimeout = sftpOperationTimeout
         self.tmuxExecutable = tmuxExecutable
         self.sessionName = sessionName
+        self.sessionOpening = sessionOpening
         self.initialViewport = initialViewport
         self.traceFlowID = traceFlowID
         self.sshRootKey = sshRootKey
@@ -56,10 +56,10 @@ struct SSHTmuxControlConfiguration: Sendable {
         RemuxSSHRootConfiguration(
             host: host,
             port: port,
-            authenticationMethod: authenticationMethod,
+            prepareAuthentication: prepareAuthentication,
             hostKeyValidator: hostKeyValidator,
             connectTimeout: connectTimeout,
-            authenticationTimeout: authenticationTimeout,
+            verificationTimeout: verificationTimeout,
             onTailscaleSSHCheck: onTailscaleSSHCheck
         )
     }
@@ -164,6 +164,8 @@ enum SSHTmuxControlTransportError: LocalizedError, Equatable, CustomStringConver
     case closed
     case stalePreparedConnection
     case controlSessionNoResponse(TimeAmount)
+    /// A channel open on the connection got no answer, so the connection was closed as dead.
+    case connectionUnresponsive
 
     var description: String {
         switch self {
@@ -187,6 +189,8 @@ enum SSHTmuxControlTransportError: LocalizedError, Equatable, CustomStringConver
             return "stalePreparedConnection"
         case .controlSessionNoResponse(let timeout):
             return "tmux control session produced no output within \(timeout)"
+        case .connectionUnresponsive:
+            return "connectionUnresponsive"
         }
     }
 
@@ -206,6 +210,8 @@ enum SSHTmuxControlTransportError: LocalizedError, Equatable, CustomStringConver
             return "The prepared SSH root reservation is no longer valid."
         case .controlSessionNoResponse(let timeout):
             return "The remote tmux control session produced no output within \(timeout)."
+        case .connectionUnresponsive:
+            return "The server stopped answering."
         }
     }
 
@@ -229,21 +235,16 @@ private extension TmuxControlTransportCloseDisposition {
     }
 }
 
-actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenessChecking,
-    TmuxControlTransportSFTPProviding, TmuxControlTransportLiveForwardProviding {
+actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenessChecking {
     nonisolated let receivedBytes: AsyncThrowingStream<Data, Error>
-    nonisolated let sessionSFTPClientProvider: RemuxSessionCitadelSFTPClientProvider
-    nonisolated let sessionLiveForwardProvider: RemuxSessionLiveForwardProvider
 
     private let configuration: SSHTmuxControlConfiguration
     private let inboundStream: SSHTmuxControlInboundStream
     private let sshRootService: RemuxSSHRootService?
-    private let sessionSFTPScope: RemuxSessionSFTPChildScope
 
     private var pendingWrites: [Data] = []
     private var preparedRoot: RemuxSSHPreparedRoot?
     private var connection: SSHTmuxControlConnection?
-    private var sessionSFTPDrainTask: Task<RemuxSFTPChildDrain, Never>?
     private var hasStarted = false
     private var isClosed = false
 
@@ -253,16 +254,6 @@ actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenes
     ) {
         self.configuration = configuration
         self.sshRootService = sshRootService
-        let sessionSFTPScope = RemuxSessionSFTPChildScope()
-        self.sessionSFTPScope = sessionSFTPScope
-        self.sessionSFTPClientProvider = RemuxSessionCitadelSFTPClientProvider(
-            scope: sessionSFTPScope,
-            hostDescription: "\(configuration.host):\(configuration.port)",
-            operationTimeout: configuration.sftpOperationTimeout
-        )
-        self.sessionLiveForwardProvider = RemuxSessionLiveForwardProvider(
-            scope: sessionSFTPScope
-        )
         let inboundStream = SSHTmuxControlInboundStream()
         self.inboundStream = inboundStream
         self.receivedBytes = inboundStream.receivedBytes
@@ -271,7 +262,13 @@ actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenes
     func prepare() async {
         guard !isClosed, preparedRoot == nil, connection == nil, !hasStarted else { return }
 
-        preparedRoot = await makePreparedRoot()
+        let prepared = await makePreparedRoot()
+        // start() or close() can run while the root is being prepared; a root they no longer want is let go.
+        guard !isClosed, preparedRoot == nil, connection == nil, !hasStarted else {
+            await prepared.cancelAndCleanup()
+            return
+        }
+        preparedRoot = prepared
     }
 
     func start(initialViewport: TmuxControlViewport?) async throws {
@@ -288,29 +285,21 @@ actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenes
             preparedRoot = existingPreparedRoot
         } else {
             preparedRoot = await makePreparedRoot()
+            guard !isClosed else {
+                await preparedRoot.cancelAndCleanup()
+                throw SSHTmuxControlTransportError.closed
+            }
         }
         self.preparedRoot = preparedRoot
         let startupTrace = preparedRoot.trace
         var startedConnection: SSHTmuxControlConnection?
         let establishedConnection: SSHTmuxControlConnection
         do {
-            let sshRoot = try await startupTrace.stage("sshRoot.ready") {
-                try await preparedRoot.sshRoot()
-            }
-            self.preparedRoot = nil
-            guard !isClosed else { throw SSHTmuxControlTransportError.closed }
+            let claimedConnection = try await claimStartupRoot(startingWith: preparedRoot)
             let startupViewport = initialViewport ?? configuration.initialViewport
             GhosttyRuntimeTrace.tmuxViewport(
                 "startup.attach session=\(configuration.sessionName) viewport=\(GhosttyRuntimeTrace.viewportDescription(startupViewport)) initialProvided=\(initialViewport != nil)"
             )
-            let claimedConnection = try await preparedRoot.claim(
-                sshRoot,
-                trace: startupTrace
-            )
-            guard !isClosed else {
-                await claimedConnection.release(.reusable)
-                throw SSHTmuxControlTransportError.closed
-            }
             establishedConnection = try await SSHTmuxControlBootstrap.openControlSession(
                 using: claimedConnection,
                 viewport: startupViewport,
@@ -326,40 +315,14 @@ actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenes
             )
             startedConnection = establishedConnection
             guard !isClosed else { throw SSHTmuxControlTransportError.closed }
-            try await sessionSFTPScope.activate(
-                rootChannel: claimedConnection.sshRoot.rootChannel,
-                invalidateRootForReuse: {
-                    await claimedConnection.invalidateForReuse()
-                }
-            )
-            await sessionLiveForwardProvider.activate(
-                openerFactory: { [sshRoot = claimedConnection.sshRoot] target in
-                    .directTCPIP(
-                        sshRoot: sshRoot,
-                        target: target,
-                        originatorAddress: Self.liveForwardOriginatorAddress
-                    )
-                }
-            )
-            guard !isClosed else { throw SSHTmuxControlTransportError.closed }
             connection = establishedConnection
             startedConnection = nil
         } catch {
-            let transportError: any Error
-            if Self.startWasInterruptedByClose(
-                error,
-                transportWasClosed: isClosed
-            ) {
-                transportError = SSHTmuxControlTransportError.closed
-            } else {
-                transportError = translateSSHRootError(error)
-            }
+            let transportError = translateSSHRootError(error)
             self.preparedRoot = nil
             self.connection = nil
-            let childDrain = await drainSessionSFTPChildren()
             await startedConnection?.close(
-                disposition: closeDispositionAfterStartFailure(transportError),
-                childDrain: childDrain
+                disposition: closeDispositionAfterStartFailure(transportError)
             )
             throw transportError
         }
@@ -376,11 +339,7 @@ actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenes
             }
         } catch {
             connection = nil
-            let childDrain = await drainSessionSFTPChildren()
-            await establishedConnection.close(
-                disposition: .invalidated,
-                childDrain: childDrain
-            )
+            await establishedConnection.close(disposition: .invalidated)
             throw error
         }
         startupTrace.event(
@@ -423,18 +382,20 @@ actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenes
         return connection.isControlChannelActive
     }
 
+#if DEBUG
+    var hasStartedForTesting: Bool {
+        hasStarted
+    }
+#endif
+
     func close(disposition: TmuxControlTransportCloseDisposition) async {
         let activeConnection = connection
         let pendingPreparedRoot = preparedRoot
         connection = nil
         preparedRoot = nil
         isClosed = true
-        let childDrain = await drainSessionSFTPChildren()
         if let activeConnection {
-            await activeConnection.close(
-                disposition: disposition,
-                childDrain: childDrain
-            )
+            await activeConnection.close(disposition: disposition)
         }
         if let pendingPreparedRoot {
             Task {
@@ -442,34 +403,6 @@ actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenes
             }
         }
         inboundStream.finish(nil)
-    }
-
-    private func drainSessionSFTPChildren() async -> RemuxSFTPChildDrain {
-        if let sessionSFTPDrainTask {
-            return await sessionSFTPDrainTask.value
-        }
-
-        let scope = sessionSFTPScope
-        let task = Task { await scope.close() }
-        sessionSFTPDrainTask = task
-        return await task.value
-    }
-
-    // The SSH wire format requires an IP-literal originator; the real
-    // originator is always this device's loopback browser connection.
-    private static let liveForwardOriginatorAddress = try! SocketAddress(
-        ipAddress: "127.0.0.1",
-        port: 0
-    )
-
-    nonisolated static func startWasInterruptedByClose(
-        _ error: any Error,
-        transportWasClosed: Bool
-    ) -> Bool {
-        guard transportWasClosed,
-              let sftpError = error as? RemuxSFTPClientError
-        else { return false }
-        return sftpError == .sessionUnavailable
     }
 
     private func closeDispositionAfterStartFailure(_ error: any Error) -> TmuxControlTransportCloseDisposition {
@@ -493,7 +426,61 @@ actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenes
             return SSHTmuxControlTransportError.closed
         case .stalePreparedRoot:
             return SSHTmuxControlTransportError.stalePreparedConnection
+        case .channelOpenTimedOut:
+            return SSHTmuxControlTransportError.connectionUnresponsive
         }
+    }
+
+    /// The root the session starts on. A prepared root whose authentication had already finished when the session
+    /// opened may be out of date: the server, the network or the trusted host key can have changed since. If it
+    /// can't be claimed, it is let go and one current attempt from the pool decides. A root still authenticating
+    /// when the session opened is the session's own attempt, and its failure stands.
+    private func claimStartupRoot(
+        startingWith prepared: RemuxSSHPreparedRoot
+    ) async throws -> RemuxSSHClaimedRoot {
+        let wasFinished = prepared.isFinished
+        do {
+            return try await claim(prepared)
+        } catch {
+            guard wasFinished, !isClosed, !Task.isCancelled, !(error is CancellationError) else { throw error }
+            prepared.trace.event("preparedRoot.replaced", fields: ["error": String(describing: error)])
+            let current = await makePreparedRoot()
+            guard !isClosed else {
+                await current.cancelAndCleanup()
+                throw SSHTmuxControlTransportError.closed
+            }
+            guard !Task.isCancelled else {
+                await current.cancelAndCleanup()
+                throw CancellationError()
+            }
+            preparedRoot = current
+            return try await claim(current)
+        }
+    }
+
+    /// While `prepared` is authenticating it is `preparedRoot`, so a close() meanwhile lets go of it.
+    private func claim(_ prepared: RemuxSSHPreparedRoot) async throws -> RemuxSSHClaimedRoot {
+        let sshRoot: RemuxSSHRoot
+        do {
+            sshRoot = try await prepared.trace.stage("sshRoot.ready") {
+                try await prepared.sshRoot()
+            }
+        } catch {
+            preparedRoot = nil
+            throw error
+        }
+        preparedRoot = nil
+        guard !isClosed else { throw SSHTmuxControlTransportError.closed }
+        guard sshRoot.rootChannel.isActive else {
+            await prepared.cancelAndCleanup()
+            throw RemuxSSHRootServiceError.stalePreparedRoot
+        }
+        let claimedConnection = try await prepared.claim(sshRoot, trace: prepared.trace)
+        guard !isClosed else {
+            await claimedConnection.release(.reusable)
+            throw SSHTmuxControlTransportError.closed
+        }
+        return claimedConnection
     }
 
     private func makePreparedRoot() async -> RemuxSSHPreparedRoot {
@@ -524,9 +511,10 @@ actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenes
     }
 
     private func tmuxAttachCommand(viewport: TmuxControlViewport) -> String {
-        SSHTmuxControlCommandBuilder.attachOrCreateControlSessionCommand(
+        SSHTmuxControlCommandBuilder.controlSessionCommand(
             tmuxExecutable: configuration.tmuxExecutable,
             sessionName: configuration.sessionName,
+            opening: configuration.sessionOpening,
             initialViewport: viewport
         )
     }
@@ -624,17 +612,8 @@ private final class SSHTmuxControlConnection: @unchecked Sendable {
         )
     }
 
-    func close(
-        disposition: TmuxControlTransportCloseDisposition,
-        childDrain: RemuxSFTPChildDrain
-    ) async {
-        let rootDisposition: RemuxSSHRootLeaseDisposition
-        if childDrain == .dirty {
-            rootDisposition = .invalidated
-        } else {
-            rootDisposition = disposition.sshRootLeaseDisposition
-        }
-        await execConnection.close(disposition: rootDisposition)
+    func close(disposition: TmuxControlTransportCloseDisposition) async {
+        await execConnection.close(disposition: disposition.sshRootLeaseDisposition)
     }
 }
 

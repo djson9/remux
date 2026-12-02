@@ -23,7 +23,7 @@ class ReleaseTest(unittest.TestCase):
                 result = Path(args[args.index("--result") + 1])
                 result.write_text(json.dumps({"status": "failed", "error": {"code": "artifact_verification_failed"}}))
 
-            with patch.object(release, "REPO", repo), patch.object(Path, "home", return_value=root), \
+            with patch.object(release, "RELEASE_DIRECTORY", root / "releases"), patch.object(release, "REPO", repo), patch.object(Path, "home", return_value=root), \
                  patch.dict(os.environ, {"REMUX_PROFILE_UUID": "existing-profile", "DEVICE_UDID": "phone"}), \
                  patch.object(release.subprocess, "check_output", side_effect=["", "a" * 40, pin, ""]), \
                  patch.object(release.tempfile, "mkdtemp", return_value=str(output)), \
@@ -33,7 +33,7 @@ class ReleaseTest(unittest.TestCase):
                     release.release("101", publish=True)
                 command.assert_called_once()
                 package.assert_not_called()
-                self.assertFalse((root / ".local/share/remux/releases/101/package").exists())
+                self.assertFalse((root / "releases/101/package").exists())
 
 
 if __name__ == "__main__":

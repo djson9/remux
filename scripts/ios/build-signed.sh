@@ -13,12 +13,13 @@ profile_uuid="${4:?existing profile UUID}"
 [[ "$build_number" =~ ^[1-9][0-9]*$ ]]
 [[ "$source_revision" =~ ^[0-9a-f]{40}$ ]]
 [[ "$profile_uuid" =~ ^[0-9A-Fa-f-]{36}$ ]]
-case "$output_dir" in /tmp/remux-ota-*|/private/tmp/remux-ota-*) ;; *) exit 2 ;; esac
+case "$output_dir" in /Volumes/T4/tmp/remux-ota-*) ;; *) exit 2 ;; esac
 
 repo_dir="$(cd "$(dirname "$0")/../.." && pwd)"
 test "$(git -C "$repo_dir" rev-parse HEAD)" = "$source_revision"
 profile="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$profile_uuid.mobileprovision"
 test -f "$profile" && test ! -L "$profile"
+export TMPDIR="/Volumes/T4/tmp"
 export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 cd "$repo_dir"
 

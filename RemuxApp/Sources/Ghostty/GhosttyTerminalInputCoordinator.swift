@@ -80,10 +80,16 @@ struct GhosttyTerminalInputCoordinator: Equatable {
         }
     }
 
-    mutating func updateSoftwareKeyboardVisibility(_ isVisible: Bool) {
+    mutating func updateSoftwareKeyboardVisibility(
+        _ isVisible: Bool,
+        isInputCovered: Bool = false
+    ) {
         isSoftwareKeyboardVisible = isVisible
 
         if isVisible {
+            // A field in a sheet uses the same system keyboard. Observe its
+            // visibility without changing the terminal's requested input state.
+            guard !isInputCovered else { return }
             // Presentation can finish after the user has already asked to
             // dismiss the keyboard. Keep that explicit dismissal authoritative
             // until UIKit confirms the keyboard is hidden.
@@ -115,119 +121,57 @@ struct GhosttyTerminalInputCoordinator: Equatable {
 }
 
 struct GhosttyTerminalInputController: Equatable {
-    enum TextAction: Equatable {
-        case submit(String)
-        case schedulePrefixFlush(token: UInt64)
-        case enterCopyMode(fallbackInput: String)
-    }
-
-    struct PasteAction: Equatable {
-        var pendingPrefixInput: String?
-        var text: String
-    }
-
-    struct KeyEventAction: Equatable {
-        var pendingPrefixInput: String?
-        var event: GhosttySurfaceKeyEvent
-    }
-
     private var modifierState = GhosttyModifierState()
-    private var tmuxPrefixInputBuffer = GhosttyTmuxPrefixInputBuffer()
+
+    var armedModifiers: ShortcutModifiers {
+        modifierState.armed
+    }
 
     var isControlArmed: Bool {
         modifierState.isControlArmed
     }
 
-    mutating func toggleControl() {
-        modifierState.toggleControl()
+    mutating func toggleModifier(_ modifier: ShortcutModifiers) {
+        modifierState.toggle(modifier)
     }
 
-    mutating func clearControl() {
-        modifierState.clearControl()
+    mutating func clearModifiers() {
+        modifierState.clear()
     }
 
+    /// A modifier whose key left the toolbar can't be seen or turned off any more, so it is dropped.
     mutating func reconcileToolbarKeys(_ toolbarKeys: TerminalToolbarKeys) {
-        if !toolbarKeys.containsControl {
-            clearControl()
-        }
+        modifierState.clear(modifierState.armed.subtracting(toolbarKeys.modifiers))
     }
 
-    mutating func receiveText(_ text: String) -> TextAction {
-        let outbound = modifierState.apply(to: text)
-        switch tmuxPrefixInputBuffer.handleText(outbound) {
-        case .submit(let input):
-            return .submit(input)
-        case .armPrefix(let token):
-            return .schedulePrefixFlush(token: token)
-        case .enterCopyMode(let fallbackInput):
-            return .enterCopyMode(fallbackInput: fallbackInput)
-        }
+    /// Return typed while a modifier is armed is the Return key with that modifier, sent as a key so the pane's
+    /// keyboard mode decides what it becomes. As text it could only be CR, which submits where Shift+Return
+    /// starts a new line.
+    func armedReturnKeyEvent(for text: String) -> GhosttySurfaceKeyEvent? {
+        guard text == "\r", !modifierState.armed.isEmpty else { return nil }
+        return GhosttySurfaceKeyEvent(keyCode: .enter)
     }
 
-    mutating func performTextInput(
-        _ text: String,
-        submit: (String) -> Bool,
-        schedulePrefixFlush: (UInt64) -> Void,
-        enterCopyMode: () -> Bool
-    ) -> Bool {
-        switch receiveText(text) {
-        case .submit(let input):
-            return submit(input)
-        case .schedulePrefixFlush(let token):
-            schedulePrefixFlush(token)
-            return true
-        case .enterCopyMode(let fallbackInput):
-            guard enterCopyMode() else {
-                return submit(fallbackInput)
-            }
-            return true
-        }
+    /// The text to send for typed text. An armed modifier applies to it unless `appliesModifiers` is false, as for
+    /// a draft an app action finishes, which leaves it armed for that action's own key. `holding` is what a toolbar
+    /// key sends with its text, added to the armed modifiers.
+    mutating func receiveText(_ text: String, holding: ShortcutModifiers = [], appliesModifiers: Bool = true) -> String {
+        appliesModifiers ? modifierState.apply(to: text, holding: holding) : text
     }
 
-    mutating func receivePaste(_ text: String) -> PasteAction {
-        PasteAction(
-            pendingPrefixInput: tmuxPrefixInputBuffer.flushPendingInput(),
-            text: text
-        )
+    /// A paste isn't the key armed modifiers wait for, so it turns them off rather than leaving them armed for
+    /// whatever comes after it.
+    mutating func receivePaste() {
+        modifierState.clear()
     }
 
-    mutating func performPaste(
-        _ text: String,
-        submitPendingPrefix: (String) -> Bool,
-        sendPaste: (String) -> Bool
-    ) -> Bool {
-        let action = receivePaste(text)
-        if let pendingPrefixInput = action.pendingPrefixInput {
-            _ = submitPendingPrefix(pendingPrefixInput)
-        }
-        return sendPaste(action.text)
-    }
-
-    mutating func receiveKeyEvent(_ event: GhosttySurfaceKeyEvent) -> KeyEventAction {
-        KeyEventAction(
-            pendingPrefixInput: tmuxPrefixInputBuffer.flushPendingInput(),
-            event: modifierState.apply(to: event)
-        )
-    }
-
-    mutating func performKeyEvent(
+    /// The event to send for a key. `appliesModifiers` is false for a key that isn't the one armed modifiers wait
+    /// for, such as an arrow of the space bar's cursor drag; they stay armed for the next key.
+    mutating func receiveKeyEvent(
         _ event: GhosttySurfaceKeyEvent,
-        submitPendingPrefix: (String) -> Bool,
-        sendKey: (GhosttySurfaceKeyEvent) -> Bool
-    ) -> Bool {
-        let action = receiveKeyEvent(event)
-        if let pendingPrefixInput = action.pendingPrefixInput {
-            _ = submitPendingPrefix(pendingPrefixInput)
-        }
-        return sendKey(action.event)
-    }
-
-    mutating func flushPendingTmuxPrefixInput() -> String? {
-        tmuxPrefixInputBuffer.flushPendingInput()
-    }
-
-    mutating func flushPendingTmuxPrefixInput(matching token: UInt64) -> String? {
-        tmuxPrefixInputBuffer.flushPendingInput(matching: token)
+        appliesModifiers: Bool = true
+    ) -> GhosttySurfaceKeyEvent {
+        appliesModifiers ? modifierState.apply(to: event) : event
     }
 }
 

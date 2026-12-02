@@ -50,7 +50,8 @@ final class TerminalSettingsRepositoryTests: XCTestCase {
                 second: .control,
                 third: .pageDown
             ),
-            showKeyboardOnTerminalTap: false
+            vibratesForBellsAndAgents: false,
+            vibratesForKeysAndButtons: true
         )
 
         try await repository.saveSettings(saved)

@@ -1,5 +1,5 @@
 {
-  "originHash" : "2b417082d109f3c4c6c83881684d01511ab715c7ad33b8f4fcaf55380661a8ba",
+  "originHash" : "04484a387fdf14f5158a88bb42f130e45e82a113b0c51dae8194d2d39a9cba52",
   "pins" : [
     {
       "identity" : "bigint",
@@ -15,16 +15,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/h3nock/Citadel.git",
       "state" : {
-        "revision" : "b3f200bf5e8cba9f5537b3643fe4d908b7fcd85c"
-      }
-    },
-    {
-      "identity" : "fluidaudio",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/FluidInference/FluidAudio.git",
-      "state" : {
-        "revision" : "19600a485baa4998812e4654b70d2bab8f2c9949",
-        "version" : "0.15.5"
+        "revision" : "5089c5e1952a829f4bc02354d74d5ceefd7af254"
       }
     },
     {
@@ -86,7 +77,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/h3nock/swift-nio-ssh.git",
       "state" : {
-        "revision" : "a0625cab4539e4a89650ce4a77f4be02f71ea60e"
+        "revision" : "14e451a88db83c68d5113c380dc5b79ddc0ba7f3"
       }
     },
     {

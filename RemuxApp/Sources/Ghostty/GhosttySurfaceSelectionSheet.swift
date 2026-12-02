@@ -190,6 +190,7 @@ struct GhosttyWindowSelectionSheet: View {
 }
 
 struct GhosttyPaneSelectionSheet: View {
+    @State private var didCopyLink = false
     @Environment(\.dismiss) private var dismiss
     @State private var removal = GhosttyTileRemoval<GhosttyPaneSelectionSheetRenderProjection.Pane>()
     @State private var renamePrompt: TerminalRenamePrompt?
@@ -256,10 +257,12 @@ struct GhosttyPaneSelectionSheet: View {
             .toolbar {
                 if let deepLink {
                     ToolbarItem(placement: .primaryAction) {
-                        Button { UIPasteboard.general.url = deepLink } label: {
-                            Label("Copy Link", systemImage: "link")
+                        Button(didCopyLink ? "Copied" : "Copy Link", systemImage: "link") {
+                            UIPasteboard.general.string = deepLink.absoluteString
+                            didCopyLink = true
+                            Haptic.tap()
                         }
-                        .accessibilityIdentifier("terminal.panes.copyLink")
+                        .accessibilityIdentifier("terminal.pane.copy-link")
                     }
                 }
             }

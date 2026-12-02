@@ -4,7 +4,7 @@ This fork follows h3nock/remux main (upstream currently distributes a TestFlight
 
 The only custom app feature retained is pane deep linking. The previous Action Button recording, Parakeet dictation, keyboard overrides, window dragging, and composer-send changes have been removed. Features independently present upstream retain their upstream behavior.
 
-Two compatibility adjustments support the release host’s Xcode 26.3: an eager array avoids an ambiguous lazy `filter` overload in `HerdrZoom`, and prewarm tracing directly awaits its MainActor method. Neither changes app behavior. Two upstream test expressions are split into explicitly typed steps for the same compiler.
+Compatibility adjustments support the release host’s Xcode 26.3: an eager array avoids an ambiguous lazy `filter` overload in `HerdrZoom`, and prewarm tracing directly awaits its MainActor method. Neither changes app behavior. Large upstream test expressions are split into explicitly typed steps for the same compiler. Composer teardown uses a plain cleanup owner to avoid the isolated-deinitializer runtime crash reproduced by the synchronous upstream tests on iOS 26.2; task cancellation and attachment cleanup remain intact.
 
 The app remains **Remux Dev**, bundle ID `com.davidjson.remux`, to update existing installations and preserve saved connections. `project.yml` is the source of truth; generate with XcodeGen 2.46.0.
 

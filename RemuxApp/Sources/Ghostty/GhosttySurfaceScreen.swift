@@ -227,6 +227,11 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
             .overlayPreferenceValue(GhosttyTerminalContainerSizePreferenceKey.self) { containerSize in
                 terminalScreen(containerSize: containerSize)
             }
+            .onChange(of: model.externalNavigationRevision) { _, _ in
+                dismissSelectionSheet()
+                isShortcutPalettePresented = false
+                if isFindPresented { closeFind() }
+            }
     }
 
     private func terminalScreen(containerSize: CGSize) -> some View {
@@ -766,11 +771,6 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background, isFindPresented { closeFind() }
-            }
-            .onChange(of: model.externalNavigationRevision) { _, _ in
-                dismissSelectionSheet()
-                isShortcutPalettePresented = false
-                if isFindPresented { closeFind() }
             }
             .onDisappear { if isFindPresented { closeFind() } }
             .onChange(of: model.commandFailureEvent) { _, event in

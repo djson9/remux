@@ -761,19 +761,18 @@ final class HerdrConnectionTests: XCTestCase {
             await connection.close(.finished)
         }
 
-        await transport.serve(
-            HerdrServerScript.agentCompletions(revision: 2, boot: boot, ["w1:p1": 5])
-                + HerdrServerScript.snapshot(revision: 2, boot: boot)
-                + HerdrServerScript.snapshot(revision: 3, boot: boot)
-                + HerdrServerScript.agentCompletions(revision: 5, boot: boot, ["w1:p1": 7])
-                + HerdrServerScript.snapshot(revision: 4, boot: boot)
-                + HerdrServerScript.snapshot(revision: 5, boot: boot)
-                + HerdrServerScript.agentCompletions(revision: 6, boot: "another", ["w1:p1": 8])
-                + HerdrServerScript.snapshot(revision: 6, boot: boot)
-                + HerdrServerScript.agentCompletions(revision: 8, boot: boot, ["w1:p1": 9])
-                + HerdrServerScript.agentCompletions(revision: 7, boot: boot, ["w1:p1": 1])
-                + HerdrServerScript.snapshot(revision: 8, boot: boot)
-        )
+        var messages = HerdrServerScript.agentCompletions(revision: 2, boot: boot, ["w1:p1": 5])
+        messages += HerdrServerScript.snapshot(revision: 2, boot: boot)
+        messages += HerdrServerScript.snapshot(revision: 3, boot: boot)
+        messages += HerdrServerScript.agentCompletions(revision: 5, boot: boot, ["w1:p1": 7])
+        messages += HerdrServerScript.snapshot(revision: 4, boot: boot)
+        messages += HerdrServerScript.snapshot(revision: 5, boot: boot)
+        messages += HerdrServerScript.agentCompletions(revision: 6, boot: "another", ["w1:p1": 8])
+        messages += HerdrServerScript.snapshot(revision: 6, boot: boot)
+        messages += HerdrServerScript.agentCompletions(revision: 8, boot: boot, ["w1:p1": 9])
+        messages += HerdrServerScript.agentCompletions(revision: 7, boot: boot, ["w1:p1": 1])
+        messages += HerdrServerScript.snapshot(revision: 8, boot: boot)
+        await transport.serve(messages)
         await events.waitForCount(7)
         let completions = await events.events.compactMap { event -> [String: UInt64]?? in
             guard case .snapshot(_, let completions) = event else { return nil }

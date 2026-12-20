@@ -6,6 +6,40 @@ import XCTest
 
 @MainActor
 final class TmuxTerminalScreenAdapterTests: XCTestCase {
+    func testResolvedPaneLinkWaitsForRestoredWindowToAppear() async throws {
+        let runtime = try GhosttyKitRuntime()
+        let session = makeSession(runtime: runtime)
+        let adapter = TmuxTerminalScreenAdapter()
+        adapter.activate(session: session, initialViewportHandler: { _, _, _ in })
+        var snapshot = topology(zoomed: false, paneCount: 1)
+        session.handleTopology(snapshot)
+
+        let resolution = RemuxRootModel.PaneLinkResolution()
+        let target = try XCTUnwrap(TmuxResolvedPaneTarget(reply: "zoom-default-test\t@2\t%20"))
+        XCTAssertNil(try resolution.selectIfReady(in: snapshot.sessionName, using: adapter))
+        resolution.complete(target)
+        XCTAssertNil(try resolution.selectIfReady(in: snapshot.sessionName, using: adapter))
+
+        snapshot.windows.append(window(id: 2, active: false, paneID: 20, zoomed: false))
+        snapshot.panes.append(pane(id: 20, windowID: 2))
+        session.handleTopology(snapshot)
+        XCTAssertEqual(try resolution.selectIfReady(in: snapshot.sessionName, using: adapter), target)
+    }
+
+    func testFailedOrWrongSessionPaneLookupDoesNotWaitForTopology() throws {
+        let adapter = TmuxTerminalScreenAdapter()
+        let other = try XCTUnwrap(TmuxResolvedPaneTarget(reply: "other\t@2\t%20"))
+        for target in [nil, other] {
+            let resolution = RemuxRootModel.PaneLinkResolution()
+            resolution.complete(target)
+            XCTAssertThrowsError(try resolution.selectIfReady(in: "main", using: adapter)) { error in
+                guard case RemuxTerminalDeepLink.OpenError.missingPane = error else {
+                    return XCTFail("Unexpected error: \(error)")
+                }
+            }
+        }
+    }
+
     func testCopiedPaneLinkUsesNativeStableTmuxIdentities() async throws {
         let runtime = try GhosttyKitRuntime()
         let session = makeSession(runtime: runtime)

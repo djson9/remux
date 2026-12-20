@@ -1452,9 +1452,32 @@ final class RemuxRootModel: ObservableObject {
     }
 
     @MainActor
-    private final class PaneLinkResolution {
-        var result: TmuxResolvedPaneTarget?
-        var completed = false
+    final class PaneLinkResolution {
+        private var result: TmuxResolvedPaneTarget?
+        private var completed = false
+        private var selected = false
+
+        func complete(_ target: TmuxResolvedPaneTarget?) {
+            result = target
+            completed = true
+        }
+
+        func selectIfReady(
+            in sessionName: String,
+            using adapter: TmuxTerminalScreenAdapter
+        ) throws -> TmuxResolvedPaneTarget? {
+            guard completed else { return nil }
+            guard let target = result, target.sessionName == sessionName else {
+                throw RemuxTerminalDeepLink.OpenError.missingPane
+            }
+            // For a newly restored window, list-panes can reply before the
+            // %window-add refresh arrives. Retry only the confirmed IDs.
+            if !selected {
+                guard adapter.focusLinkedPane(target) else { return nil }
+                selected = true
+            }
+            return target
+        }
     }
 
     func openTerminalLink(_ link: RemuxTerminalDeepLink) async throws {
@@ -1488,7 +1511,6 @@ final class RemuxRootModel: ObservableObject {
         screen.terminalScreenAdapter.prepareForExternalNavigation()
         let resolution = PaneLinkResolution()
         var requested = false
-        var selected = false
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(30))
         while clock.now < deadline {
@@ -1503,26 +1525,15 @@ final class RemuxRootModel: ObservableObject {
                 if !requested {
                     requested = true
                     session.controller.requestResolvePaneTarget(link.target) { target in
-                        Task { @MainActor in
-                            resolution.result = target
-                            resolution.completed = true
-                        }
+                        Task { @MainActor in resolution.complete(target) }
                     }
                 }
-                if resolution.completed {
-                    guard let target = resolution.result, target.sessionName == link.sessionName else {
-                        throw RemuxTerminalDeepLink.OpenError.missingPane
-                    }
-                    if !selected {
-                        guard screen.terminalScreenAdapter.focusLinkedPane(target) else { throw RemuxTerminalDeepLink.OpenError.missingPane }
-                        selected = true
-                    }
-                    if let topology = session.topology,
-                       topology.activeWindowID == target.windowID,
-                       topology.windows.first(where: { $0.id == target.windowID })?.activePaneID == target.paneID,
-                       screen.terminalScreenAdapter.terminalInteractionProjection.isInputAvailable {
-                        return
-                    }
+                if let target = try resolution.selectIfReady(in: link.sessionName, using: screen.terminalScreenAdapter),
+                   let topology = session.topology,
+                   topology.activeWindowID == target.windowID,
+                   topology.windows.first(where: { $0.id == target.windowID })?.activePaneID == target.paneID,
+                   screen.terminalScreenAdapter.terminalInteractionProjection.isInputAvailable {
+                    return
                 }
             }
             try await Task.sleep(for: .milliseconds(100))

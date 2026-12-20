@@ -892,7 +892,7 @@ extension TmuxTerminalScreenAdapter: GhosttyTerminalScreenModeling {
         guard let session else { return [] }
         return prioritizedLeafIDs.filter { leafID in
             guard let paneID = identities.paneID(for: leafID) else { return false }
-            return session.surfacesByPaneID[paneID] != nil
+            return session.canCapturePickerPreview(paneID: paneID)
         }
     }
 

@@ -9,6 +9,9 @@ protocol TmuxControlTransport: Sendable {
     /// where the transport becomes usable and queued writes may flush.
     func prepare() async
     func start(initialViewport: TmuxControlViewport?) async throws
+    /// Preparation can predate a pane link. Choose the destination when
+    /// opening the channel so a prepared SSH connection is still reusable.
+    func start(initialViewport: TmuxControlViewport?, opening: SessionOpening) async throws
     func send(_ data: Data) async throws
     func close(disposition: TmuxControlTransportCloseDisposition) async
 }
@@ -35,4 +38,8 @@ enum TmuxControlTransportCloseDisposition: Equatable, Sendable {
 
 extension TmuxControlTransport {
     func prepare() async {}
+
+    func start(initialViewport: TmuxControlViewport?, opening: SessionOpening) async throws {
+        try await start(initialViewport: initialViewport)
+    }
 }

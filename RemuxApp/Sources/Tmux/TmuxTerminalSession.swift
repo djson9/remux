@@ -39,6 +39,7 @@ final class TmuxTerminalSession: ObservableObject {
     /// Previews are captured one at a time: the generation tells a capture it was ended, and the
     /// awaited pane is the one whose frame it waits for.
     private var pickerPreviewCapture: (generation: Int, awaitedPaneID: TmuxPaneID?) = (0, nil)
+    private var pickerSurfaceWait: (paneID: TmuxPaneID, continuation: CheckedContinuation<Void, Never>)?
     private var pendingTerminalsByPaneID: [
         TmuxPaneID: TmuxSessionController.RetainedPaneTerminal
     ] = [:]
@@ -130,7 +131,7 @@ final class TmuxTerminalSession: ObservableObject {
 
     // MARK: Connection
 
-    func connect(viewport: TmuxControlViewport?) {
+    func connect(viewport: TmuxControlViewport?, opening: SessionOpening = .attach) {
         guard !isShutDown, !didStartLink, let viewport else { return }
         didStartLink = true
         linkIsActive = true
@@ -138,7 +139,7 @@ final class TmuxTerminalSession: ObservableObject {
         let link = self.link
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                try await link.start(viewport: viewport)
+                try await link.start(viewport: viewport, opening: opening)
             } catch {
                 await self?.connectFailed(link: link, error: error)
             }
@@ -175,6 +176,7 @@ final class TmuxTerminalSession: ObservableObject {
     func shutdown() async {
         guard !isShutDown else { return }
         isShutDown = true
+        cancelPickerPreview()
         endKeyboardHold()
         livePaneIDs.removeAll()
         pendingTerminalsByPaneID.removeAll()
@@ -238,14 +240,13 @@ final class TmuxTerminalSession: ObservableObject {
         livePaneIDs = Set(snapshot.panes.lazy.filter { $0.phase == .live }.map(\.id))
         pendingTerminalsByPaneID = pendingTerminalsByPaneID.filter { paneIDs.contains($0.key) }
         presentationFailures = presentationFailures.filter { paneIDs.contains($0.key) }
-        for paneID in pendingTerminalsByPaneID.keys.sorted() {
-            createSurfaceIfPossible(paneID: paneID)
-        }
+        createActiveWindowSurfaces()
         reconcilePresentationActivity()
         reconcileKeyboardSize()
     }
 
     private func handlePaneRemoved(_ paneID: TmuxPaneID) {
+        if pickerSurfaceWait?.paneID == paneID { cancelPickerPreview() }
         livePaneIDs.remove(paneID)
         pendingTerminalsByPaneID.removeValue(forKey: paneID)
         presentationFailures.removeValue(forKey: paneID)
@@ -259,7 +260,7 @@ final class TmuxTerminalSession: ObservableObject {
     ) {
         let paneID = terminal.paneID
         guard !isShutDown, presentationFailures[paneID] == nil,
-              topology?.panes.contains(where: { $0.id == paneID }) == true
+              let topology, let pane = topology.panes.first(where: { $0.id == paneID })
         else { return }
 
         // The retained terminal handoff is the native client's live boundary.
@@ -272,7 +273,12 @@ final class TmuxTerminalSession: ObservableObject {
               pendingTerminalsByPaneID[paneID] == nil
         else { return }
         pendingTerminalsByPaneID[paneID] = terminal
-        createSurfaceIfPossible(paneID: paneID)
+        if pane.windowID == topology.activeWindowID {
+            createSurfaceIfPossible(paneID: paneID)
+        } else {
+            // The open picker can now request this window's preview.
+            presentationDidChange()
+        }
     }
 
     private func markPaneLiveAfterTerminalHandoff(_ paneID: TmuxPaneID) {
@@ -346,11 +352,18 @@ final class TmuxTerminalSession: ObservableObject {
         guard measurement != viewportMeasurement else { return }
         viewportMeasurement = measurement
         reconcileSurfaceDisplayMetrics()
-        for paneID in pendingTerminalsByPaneID.keys.sorted() {
-            createSurfaceIfPossible(paneID: paneID)
-        }
+        createActiveWindowSurfaces()
         reconcilePresentationActivity()
         reconcileKeyboardSize()
+    }
+
+    // Ghostty keeps every terminal current. Allocate renderers only for the
+    // active window's splits, a selection in progress, or a requested preview.
+    private func createActiveWindowSurfaces() {
+        guard !pendingTerminalsByPaneID.isEmpty, let topology, let active = topology.activeWindowID else { return }
+        for pane in topology.panes where pane.windowID == active && pendingTerminalsByPaneID[pane.id] != nil {
+            createSurfaceIfPossible(paneID: pane.id)
+        }
     }
 
     private func createSurfaceIfPossible(paneID: TmuxPaneID) {
@@ -377,6 +390,9 @@ final class TmuxTerminalSession: ObservableObject {
                 return
             }
             creatingPaneIDs.remove(paneID)
+            defer {
+                if pickerSurfaceWait?.paneID == paneID { finishPickerSurfaceWait() }
+            }
             // The terminal stays pending until its renderer's creation and
             // registration finish, whatever the result.
             pendingTerminalsByPaneID.removeValue(forKey: paneID)
@@ -667,7 +683,19 @@ final class TmuxTerminalSession: ObservableObject {
     func prepareForPaneSelection(paneID: TmuxPaneID) {
         guard !isShutDown else { return }
         cancelPickerPreview()
+        createSurfaceIfPossible(paneID: paneID)
         surfacesByPaneID[paneID]?.renderer.prepare()
+    }
+
+    func canCapturePickerPreview(paneID: TmuxPaneID) -> Bool {
+        surfacesByPaneID[paneID] != nil ||
+            (viewportMeasurement != nil && pendingTerminalsByPaneID[paneID] != nil)
+    }
+
+    private func finishPickerSurfaceWait() {
+        let wait = pickerSurfaceWait
+        pickerSurfaceWait = nil
+        wait?.continuation.resume()
     }
 
     /// The preview of the window `paneID` is the active pane of: the window's rows around that pane's
@@ -694,6 +722,7 @@ final class TmuxTerminalSession: ObservableObject {
     /// Ends the running preview capture, whichever pane's frame it waits for.
     func cancelPickerPreview() {
         pickerPreviewCapture.generation += 1
+        finishPickerSurfaceWait()
         guard let paneID = pickerPreviewCapture.awaitedPaneID else { return }
         pickerPreviewCapture.awaitedPaneID = nil
         surfacesByPaneID[paneID]?.renderer.cancelPickerCaptureForPresentation()
@@ -728,6 +757,13 @@ final class TmuxTerminalSession: ObservableObject {
         budget: GhosttyPanePreviewSession.PixelBudget,
         generation: Int
     ) async -> GhosttyPanePreviewSession.Preview? {
+        for pane in window.panes where surfacesByPaneID[pane.id] == nil {
+            createSurfaceIfPossible(paneID: pane.id)
+            if creatingPaneIDs.contains(pane.id) {
+                await withCheckedContinuation { pickerSurfaceWait = (pane.id, $0) }
+            }
+            guard !isShutDown, !Task.isCancelled, generation == pickerPreviewCapture.generation else { return nil }
+        }
         guard let geometry = surfacesByPaneID[paneID]?.renderer.pickerPreviewGeometry else { return nil }
         let zoom = PanePreviewLayout.previewZoom(
             windowWidth: Int(window.grid.columns) * geometry.cellWidth,

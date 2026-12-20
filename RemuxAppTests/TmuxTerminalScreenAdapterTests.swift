@@ -6,6 +6,31 @@ import XCTest
 
 @MainActor
 final class TmuxTerminalScreenAdapterTests: XCTestCase {
+    func testStableLinkSelectsKnownPaneImmediatelyAndLooksUpUnknownTargets() async throws {
+        let runtime = try GhosttyKitRuntime()
+        let session = makeSession(runtime: runtime)
+        let adapter = TmuxTerminalScreenAdapter()
+        adapter.activate(session: session, initialViewportHandler: { _, _, _ in })
+        var snapshot = topology(zoomed: false, paneCount: 1)
+        snapshot.windows.append(window(id: 2, active: false, paneID: 20, zoomed: false))
+        snapshot.panes.append(pane(id: 20, windowID: 2))
+        session.handleTopology(snapshot)
+
+        let link = RemuxTerminalDeepLink(server: "mini", target: "=zoom-default-test:@2.%20")
+        let resolution = RemuxRootModel.PaneLinkResolution()
+        resolution.begin(link, using: adapter) { _ in XCTFail("Known IDs should not issue list-panes") }
+        XCTAssertEqual(try resolution.selectIfReady(in: link.sessionName, using: adapter)?.paneID, 20)
+
+        for address in ["=zoom-default-test:@1.%20", "=zoom-default-test:@3.%30",
+                        "=other:@2.%20", "zoom-default-test:2.0"] {
+            let pending = RemuxRootModel.PaneLinkResolution()
+            var queried = false
+            pending.begin(.init(server: "mini", target: address), using: adapter) { _ in queried = true }
+            XCTAssertTrue(queried, address)
+            XCTAssertNil(try pending.selectIfReady(in: link.sessionName, using: adapter))
+        }
+    }
+
     func testResolvedPaneLinkWaitsForRestoredWindowToAppear() async throws {
         let runtime = try GhosttyKitRuntime()
         let session = makeSession(runtime: runtime)

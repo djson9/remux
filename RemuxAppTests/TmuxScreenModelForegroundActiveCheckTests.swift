@@ -6,6 +6,29 @@ import XCTest
 
 @MainActor
 final class TmuxScreenModelForegroundActiveCheckTests: XCTestCase {
+    func testLinkedPaneUsesPreparedSessionTransportWithNewOpening() async throws {
+        let saved = makeTarget()
+        var linked = saved
+        linked.opening = .attachPane(windowID: 39, paneID: 42)
+        let transport = ForegroundInactiveTransport(isActive: true)
+        let coordinator = RemuxPreparedTransportCoordinator { target in
+            XCTAssertEqual(target.opening, .attach)
+            return transport
+        }
+        coordinator.prepareTransport(for: saved, reason: .library)
+        let model = TmuxScreenModel(
+            target: linked,
+            sessionInstanceID: UUID(),
+            transportFactory: { coordinator.claimOrCreateTransport(for: $0) },
+            onRuntimeStateChange: { _ in },
+            initialClientSize: Self.initialClientSize
+        )
+        try await waitUntil("linked transport did not start") { await transport.didStart() }
+        let opening = await transport.recordedOpening
+        XCTAssertEqual(opening, linked.opening)
+        await model.stop()
+    }
+
     func testInitialConnectWaitsForMeasuredViewport() async throws {
         let target = makeTarget()
         let transport = ForegroundInactiveTransport(isActive: true)
@@ -290,6 +313,7 @@ private actor ForegroundInactiveTransport: TmuxControlTransport, TmuxControlTran
     private let continuation: AsyncThrowingStream<Data, Error>.Continuation
     private var started = false
     private var recordedInitialViewport: TmuxControlViewport?
+    private(set) var recordedOpening: SessionOpening?
     private var recordedActiveCheckCount = 0
     private var recordedCloseDispositions: [TmuxControlTransportCloseDisposition] = []
 
@@ -301,6 +325,11 @@ private actor ForegroundInactiveTransport: TmuxControlTransport, TmuxControlTran
             capturedContinuation = continuation
         }
         continuation = capturedContinuation!
+    }
+
+    func start(initialViewport: TmuxControlViewport?, opening: SessionOpening) async throws {
+        recordedOpening = opening
+        try await start(initialViewport: initialViewport)
     }
 
     func start(initialViewport: TmuxControlViewport?) async throws {

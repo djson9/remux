@@ -31,6 +31,30 @@ extension SavedServer {
 
 @MainActor
 final class RemuxRootModelTests: XCTestCase {
+    func testStablePaneLinkTargetsFirstAttachOnly() async throws {
+        let pair = makePasswordBackedServer()
+        let factory = RecordingTerminalScreenModelFactory()
+        let harness = makeHarness(
+            servers: [pair.server],
+            identities: [pair.identity],
+            tmuxSessionDiscoverer: { _, _, _ in ["main"] },
+            terminalScreenModelFactory: factory.factory
+        )
+        try await harness.credentialHelper.savePassword("secret", for: pair.server.id)
+        await harness.model.load()
+        let link = RemuxTerminalDeepLink(server: pair.server.id.uuidString, target: "=main:@39.%42")
+        let open = Task { try await harness.model.openTerminalLink(link) }
+        let started = await waitUntil { !factory.createdTargets.isEmpty }
+        open.cancel()
+        _ = await open.result
+        XCTAssertTrue(started)
+        let first = try XCTUnwrap(factory.createdTargets.first)
+        XCTAssertEqual(first.workspace.sessionName, "main")
+        XCTAssertEqual(first.opening, .attachPane(windowID: 39, paneID: 42))
+        harness.model.reconnectActiveSession(first.workspace.id, source: .manualButton)
+        XCTAssertEqual(factory.createdTargets.last?.opening, .attach)
+    }
+
     func testPaneLinkRequiresASavedServerAndKeepsLibraryVisible() async {
         let harness = makeHarness()
         await harness.model.load()

@@ -167,7 +167,7 @@ final class TmuxScreenModel: ObservableObject {
         )
         lastSubmittedClientSize = initialSize
         report(currentRuntimeState(for: session?.state ?? .attaching, connecting: true))
-        session?.connect(viewport: viewport)
+        session?.connect(viewport: viewport, opening: target.opening)
     }
 
     /// Measures the area above the keyboard as the client's viewport is measured, for the window size.

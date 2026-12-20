@@ -6,6 +6,40 @@ import UIKit
 
 @MainActor
 final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
+    func testBackgroundWindowsStayLiveWithoutRenderersUntilPreviewOrSelection() async throws {
+        let runtime = try GhosttyKitRuntime()
+        let session = TmuxTerminalSession(
+            app: runtime.appHandleForTesting,
+            transport: DeterministicTmuxControlTransport(chunks: []),
+            baseSurfaceConfig: { runtime.makeTmuxBaseSurfaceConfig() },
+            paneViewTheme: { .remuxDark }
+        )
+        let adapter = TmuxTerminalScreenAdapter()
+        adapter.activate(session: session, initialViewportHandler: { _, _, _ in })
+        try await hydrateNativePane(in: session, extraWindows: 2)
+        let measurement = try XCTUnwrap(runtime.measureTmuxViewportLayout(
+            size: CGSize(width: 390, height: 600), scale: UIScreen.main.scale
+        ))
+        session.updateViewportMeasurement(measurement)
+        for _ in 0..<3 { await drain(session.controller) }
+        XCTAssertEqual(session.livePaneIDs, [0, 1, 2])
+        XCTAssertEqual(Set(session.surfacesByPaneID.keys), [0])
+        let sheet = adapter.windowSelectionSheetRenderProjection(group: nil)
+        XCTAssertEqual(sheet.previewLeafIDs.count, 3)
+
+        let preview = await session.capturePickerPreview(paneID: 1, budget: .init(width: 320, height: 180))
+        XCTAssertNotNil(preview)
+        XCTAssertEqual(Set(session.surfacesByPaneID.keys), [0, 1])
+        XCTAssertEqual(session.topology?.activeWindowID, 0)
+
+        session.controller.pump(Data("%session-window-changed $42 @2\n".utf8))
+        for _ in 0..<3 { await drain(session.controller) }
+        XCTAssertEqual(session.topology?.activeWindowID, 2)
+        XCTAssertEqual(Set(session.surfacesByPaneID.keys), [0, 1, 2])
+        adapter.invalidate()
+        await session.shutdown()
+    }
+
     func testRetainedTerminalHandoffPromotesHydratingPaneToLive() async throws {
         let runtime = try GhosttyKitRuntime()
         let session = makeSession(runtime: runtime)
@@ -720,7 +754,7 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         )
     }
 
-    private func hydrateNativePane(in session: TmuxTerminalSession) async throws {
+    private func hydrateNativePane(in session: TmuxTerminalSession, extraWindows: Int = 0) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             session.controller.start(initialSize: .init(cols: 83, rows: 44)) {
                 continuation.resume(with: $0)
@@ -728,12 +762,16 @@ final class TmuxTerminalSessionShutdownDrainTests: XCTestCase {
         }
         session.controller.pump(Data("%begin 1 1 0\n%end 1 1 0\n%session-changed $42 main\n".utf8))
         await drain(session.controller)
+        let windows = (0...extraWindows).map { index in
+            let layout = String(0xb7dd + index, radix: 16) + ",83x44,0,0,\(index)"
+            return "$42 @\(index) \(index == 0 ? 1 : 0) %\(index) 83 44 \(layout) \(layout) test\n"
+        }.joined()
         session.controller.pump(Data((
             "%begin 2 2 1\n3.1\n%end 2 2 1\n%begin 3 3 1\n%end 3 3 1\n"
-            + "%begin 4 4 1\n$42 @0 1 %0 83 44 b7dd,83x44,0,0,0 b7dd,83x44,0,0,0 test\n%end 4 4 1\n"
+            + "%begin 4 4 1\n\(windows)%end 4 4 1\n"
         ).utf8))
         await drain(session.controller)
-        let hydration = (5...9).map { "%begin \($0) \($0) 1\n%end \($0) \($0) 1\n" }.joined()
+        let hydration = (5...(9 + 4 * extraWindows)).map { "%begin \($0) \($0) 1\n%end \($0) \($0) 1\n" }.joined()
         session.controller.pump(Data(hydration.utf8))
         for _ in 0..<3 { await drain(session.controller) }
     }

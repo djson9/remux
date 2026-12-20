@@ -257,6 +257,8 @@ struct SavedWorkspace: Identifiable, Equatable, Codable, Sendable {
 enum SessionOpening: Equatable, Sendable {
     /// Attach to the session by its exact name; a session that's gone stays gone.
     case attach
+    /// Start this attachment at the linked pane. Later reconnects use .attach.
+    case attachPane(windowID: TmuxWindowID, paneID: TmuxPaneID)
     /// Attach to it, or create it when it isn't there.
     case create
 }

@@ -49,7 +49,7 @@ actor TmuxSessionLink {
     /// Establish the control channel before creating the native client. This
     /// order prevents its initial refresh/list batch from racing transport
     /// opening; the controller reconciles any newer viewport in its startup.
-    func start(viewport: TmuxControlViewport?) async throws {
+    func start(viewport: TmuxControlViewport?, opening: SessionOpening = .attach) async throws {
         guard !stopped else { throw LinkError.stopped }
         guard let viewport else { throw LinkError.missingInitialViewport }
 
@@ -74,7 +74,7 @@ actor TmuxSessionLink {
             }
         }
 
-        try await transport.start(initialViewport: viewport)
+        try await transport.start(initialViewport: viewport, opening: opening)
         guard !stopped else { throw LinkError.stopped }
         try await withCheckedThrowingContinuation { continuation in
             controller.start(

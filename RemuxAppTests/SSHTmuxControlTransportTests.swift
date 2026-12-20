@@ -1699,6 +1699,19 @@ final class SSHTmuxControlTransportTests: XCTestCase {
         XCTAssertFalse(command.contains("new-session"))
     }
 
+    func testPaneLinkAttachesDirectlyWithExactSessionFallback() {
+        let command = SSHTmuxControlCommandBuilder.controlSessionCommand(
+            tmuxExecutable: "tmux", sessionName: "Jay's Work", opening: .attachPane(windowID: 39, paneID: 42),
+            initialViewport: .default
+        )
+        XCTAssertTrue(command.contains(#"target="=$session""#))
+        XCTAssertTrue(command.contains(#"list-panes -t "=$session:@39""#))
+        XCTAssertTrue(command.contains(#"grep -Fxq "%42"; then target="=$session:@39.%42""#))
+        XCTAssertTrue(command.contains(#"exec "$resolved" -u -C attach-session -t "$target""#))
+        XCTAssertFalse(command.contains("Jay's Work"))
+        XCTAssertFalse(command.contains("new-session"))
+    }
+
     func testControlSessionCommandDelegatesStartupToPOSIXShell() {
         let command = SSHTmuxControlCommandBuilder.controlSessionCommand(
             tmuxExecutable: "tmux",

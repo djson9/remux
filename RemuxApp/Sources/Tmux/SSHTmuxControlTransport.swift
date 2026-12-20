@@ -272,6 +272,10 @@ actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenes
     }
 
     func start(initialViewport: TmuxControlViewport?) async throws {
+        try await start(initialViewport: initialViewport, opening: configuration.sessionOpening)
+    }
+
+    func start(initialViewport: TmuxControlViewport?, opening: SessionOpening) async throws {
         guard !isClosed else { throw SSHTmuxControlTransportError.closed }
         guard !hasStarted else { throw SSHTmuxControlTransportError.alreadyStarted }
         hasStarted = true
@@ -303,7 +307,7 @@ actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenes
             establishedConnection = try await SSHTmuxControlBootstrap.openControlSession(
                 using: claimedConnection,
                 viewport: startupViewport,
-                command: tmuxAttachCommand(viewport: startupViewport),
+                command: tmuxAttachCommand(viewport: startupViewport, opening: opening),
                 controlNoResponseTimeout: configuration.controlNoResponseTimeout,
                 trace: startupTrace,
                 onOutput: { [inboundStream] data in
@@ -510,11 +514,11 @@ actor SSHTmuxControlTransport: TmuxControlTransport, TmuxControlTransportLivenes
         )
     }
 
-    private func tmuxAttachCommand(viewport: TmuxControlViewport) -> String {
+    private func tmuxAttachCommand(viewport: TmuxControlViewport, opening: SessionOpening) -> String {
         SSHTmuxControlCommandBuilder.controlSessionCommand(
             tmuxExecutable: configuration.tmuxExecutable,
             sessionName: configuration.sessionName,
-            opening: configuration.sessionOpening,
+            opening: opening,
             initialViewport: viewport
         )
     }

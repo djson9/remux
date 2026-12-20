@@ -2,6 +2,17 @@ import XCTest
 @testable import Remux
 
 final class RemuxTerminalDeepLinkTests: XCTestCase {
+    func testOnlyCanonicalStableLinksCanSkipServerLookup() throws {
+        let url = try XCTUnwrap(URL(string: "remuxdev://open?server=mini&target=%3Dmain%3A%4039.%2542"))
+        let link = try XCTUnwrap(RemuxTerminalDeepLink(url: url))
+        XCTAssertEqual(link.stablePane, TmuxResolvedPaneTarget(reply: "main\t@39\t%42"))
+        for target in ["main:@39.%42", "=main:39.42", "=main:@39.1", "=main:@39",
+                       "=main:@39.%42.%9", "=main:@39.%42x", "=main:@+39.%42",
+                       "=main:@39.%18446744073709551616"] {
+            XCTAssertNil(RemuxTerminalDeepLink(server: "mini", target: target).stablePane, target)
+        }
+    }
+
     func testNativeTargetRoundTripsThroughURLWithoutChangingPunctuation() throws {
         let link = RemuxTerminalDeepLink(server: UUID().uuidString, target: "=Jay's Work & Play:@17.%42")
         XCTAssertEqual(RemuxTerminalDeepLink(url: link.url), link)

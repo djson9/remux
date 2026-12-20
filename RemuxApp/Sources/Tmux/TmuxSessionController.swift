@@ -342,7 +342,7 @@ final class TmuxSessionController: @unchecked Sendable {
                 controller.handleAction(action.pointee)
             }
             config.history_line_limit_is_set = true
-            config.history_line_limit = 2_000
+            config.history_line_limit = 250
             config.max_scrollback = 10_000
             config.initial_columns = columns
             config.initial_rows = rows

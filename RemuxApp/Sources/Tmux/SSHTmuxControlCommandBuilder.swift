@@ -11,6 +11,15 @@ enum SSHTmuxControlCommandBuilder {
         let open = switch opening {
         case .attach:
             #"exec "$resolved" -u -C attach-session -t "=$session""#
+        case .attachPane(let windowID, let paneID):
+            // Check the pair on the SSH host before entering control mode.
+            // A stale link still opens the session so Remux can report the
+            // missing pane without treating the whole session as disconnected.
+            [
+                #"target="=$session""#,
+                ##"if "$resolved" list-panes -t "=$session:@\##(windowID)" -F "#{pane_id}" 2>/dev/null | grep -Fxq "%\##(paneID)"; then target="=$session:@\##(windowID).%\##(paneID)"; fi"##,
+                #"exec "$resolved" -u -C attach-session -t "$target""#,
+            ].joined(separator: "; ")
         case .create:
             #"exec "$resolved" -u -C new-session -A -s "$session" -x \#(initialViewport.columns) -y \#(initialViewport.rows)"#
         }

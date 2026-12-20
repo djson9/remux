@@ -1457,6 +1457,23 @@ final class RemuxRootModel: ObservableObject {
         private var completed = false
         private var selected = false
 
+        func begin(
+            _ link: RemuxTerminalDeepLink,
+            using adapter: TmuxTerminalScreenAdapter,
+            resolve: (@escaping @Sendable (TmuxResolvedPaneTarget?) -> Void) -> Void
+        ) {
+            // The latest tmux snapshot already confirms all three IDs for
+            // an existing pane. Select it on this turn, before the first sleep.
+            if let target = link.stablePane, adapter.focusLinkedPane(target) {
+                complete(target)
+                selected = true
+                return
+            }
+            resolve { target in
+                Task { @MainActor in self.complete(target) }
+            }
+        }
+
         func complete(_ target: TmuxResolvedPaneTarget?) {
             result = target
             completed = true
@@ -1489,10 +1506,17 @@ final class RemuxRootModel: ObservableObject {
         guard let server = matches.first else { throw RemuxTerminalDeepLink.OpenError.savedServer }
         guard matches.count == 1 else { throw RemuxTerminalDeepLink.OpenError.ambiguousServer }
 
+        let opening: SessionOpening = link.stablePane.map {
+            .attachPane(windowID: $0.windowID, paneID: $0.paneID)
+        } ?? .attach
         if let active = activeSessions.first(where: {
             $0.target.workspace.backend == .tmux && $0.target.server.id == server.id && $0.target.workspace.sessionName == link.sessionName
         }) {
-            showActiveSession(active.id)
+            if active.runtimeState.disconnectedReason != nil {
+                reconnectActiveSession(active.id, source: .activeSessionTap, linkOpening: opening)
+            } else {
+                showActiveSession(active.id)
+            }
         } else {
             // Links open an existing tmux session; a stale link must not create one.
             await refreshSessionsAndWait(for: server.id)
@@ -1500,7 +1524,9 @@ final class RemuxRootModel: ObservableObject {
             let discovery = sessionDiscovery(for: server.id).tmux
             guard discovery.phase == .loaded else { throw RemuxTerminalDeepLink.OpenError.connection }
             guard discovery.sessionNames.contains(link.sessionName) else { throw RemuxTerminalDeepLink.OpenError.missingSession }
-            await connectToDiscoveredSession(SessionLocator(backend: .tmux, name: link.sessionName), on: server.id)
+            await connectToDiscoveredSession(
+                SessionLocator(backend: .tmux, name: link.sessionName), on: server.id, opening: opening
+            )
         }
         try Task.checkCancellation()
         guard case .terminal(let workspaceID) = state,
@@ -1524,8 +1550,8 @@ final class RemuxRootModel: ObservableObject {
             if let session = screen.session, session.state == .ready {
                 if !requested {
                     requested = true
-                    session.controller.requestResolvePaneTarget(link.target) { target in
-                        Task { @MainActor in resolution.complete(target) }
+                    resolution.begin(link, using: screen.terminalScreenAdapter) { completion in
+                        session.controller.requestResolvePaneTarget(link.target, completion: completion)
                     }
                 }
                 if let target = try resolution.selectIfReady(in: link.sessionName, using: screen.terminalScreenAdapter),
@@ -1560,7 +1586,8 @@ final class RemuxRootModel: ObservableObject {
     /// Opens a session that discovery found on a server, through its saved session if there is one.
     func connectToDiscoveredSession(
         _ locator: SessionLocator,
-        on serverID: SavedServer.ID
+        on serverID: SavedServer.ID,
+        opening: SessionOpening = .attach
     ) async {
         guard !locator.name.isEmpty,
               let server = library.server(id: serverID) else {
@@ -1569,12 +1596,13 @@ final class RemuxRootModel: ObservableObject {
         let workspace = library.workspaces(for: serverID).first {
             $0.locator == locator
         } ?? SavedWorkspace(serverID: serverID, backend: locator.backend, sessionName: locator.name)
-        await connect(server: server, workspace: workspace)
+        await connect(server: server, workspace: workspace, opening: opening)
     }
 
     private func connect(
         server: SavedServer,
-        workspace: SavedWorkspace
+        workspace: SavedWorkspace,
+        opening: SessionOpening = .attach
     ) async {
         let workspaceID = workspace.id
         let flow = sessionOpenFlowID(workspaceID)
@@ -1621,7 +1649,7 @@ final class RemuxRootModel: ObservableObject {
         // lastOpenedAt is saved and the library reloads. The awaits stay
         // sequential in this call so a later delete or edit cannot interleave
         // with a dangling save and resurrect a removed profile.
-        activate(server: server, workspace: openedWorkspace, sshAuth: sshAuth)
+        activate(server: server, workspace: openedWorkspace, sshAuth: sshAuth, opening: opening)
 
         do {
             try await dependencies.profileRepository.saveProfile(server: server, workspace: openedWorkspace)
@@ -1747,7 +1775,8 @@ final class RemuxRootModel: ObservableObject {
 
     func reconnectActiveSession(
         _ id: SavedWorkspace.ID,
-        source: TerminalReconnectSource
+        source: TerminalReconnectSource,
+        linkOpening: SessionOpening? = nil
     ) {
         guard let currentSession = RemuxActiveSessionCollection.session(id, in: activeSessions) else {
             state = .library
@@ -1788,7 +1817,7 @@ final class RemuxRootModel: ObservableObject {
             )
             return
         }
-        guard let session = RemuxActiveSessionCollection.runtimeReplacementSession(
+        guard var session = RemuxActiveSessionCollection.runtimeReplacementSession(
             workspaceID: id,
             source: source,
             in: activeSessions
@@ -1796,6 +1825,7 @@ final class RemuxRootModel: ObservableObject {
             state = .library
             return
         }
+        if let linkOpening { session.target.opening = linkOpening }
         prepareTmuxTransport(for: session.target, reason: .reconnect)
         replaceTerminalRuntime(for: session)
         RemuxActiveSessionCollection.replaceRuntime(with: session, in: &activeSessions)

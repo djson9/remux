@@ -10,6 +10,17 @@ struct RemuxTerminalDeepLink: Equatable, Sendable {
         return name.hasPrefix("=") ? String(name.dropFirst()) : name
     }
 
+    /// Only the exact ID form emitted by Copy Link and Codex Compact can
+    /// be matched against a live topology without resolving names or indices.
+    var stablePane: TmuxResolvedPaneTarget? {
+        let prefix = "=\(sessionName):@"
+        guard !sessionName.isEmpty, target.hasPrefix(prefix) else { return nil }
+        let ids = target.dropFirst(prefix.count).components(separatedBy: ".%")
+        guard ids.count == 2, let window = UInt64(ids[0]), let pane = UInt64(ids[1]),
+              target == "\(prefix)\(window).%\(pane)" else { return nil }
+        return TmuxResolvedPaneTarget(sessionName: sessionName, windowID: TmuxWindowID(window), paneID: TmuxPaneID(pane))
+    }
+
     init(server: String, target: String) {
         self.server = server
         self.target = target
@@ -62,7 +73,9 @@ struct TmuxResolvedPaneTarget: Equatable, Sendable {
     let sessionName: String
     let windowID: TmuxWindowID
     let paneID: TmuxPaneID
+}
 
+extension TmuxResolvedPaneTarget {
     init?(reply: String) {
         let fields = reply.trimmingCharacters(in: .newlines).split(separator: "\t", omittingEmptySubsequences: false)
         guard fields.count == 3, !fields[0].isEmpty, fields[1].hasPrefix("@"), fields[2].hasPrefix("%"),

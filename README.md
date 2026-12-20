@@ -47,7 +47,8 @@ Requirements:
 - Xcode 26 or later
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen)
 
-Fetch the prebuilt GhosttyKit framework:
+The first build of this fork also needs Zig 0.16.0 and Xcode’s Metal toolchain.
+Install the [patched GhosttyKit](docs/personal-fork.md#ghosttykit) from source or the local build cache.
 
 ```bash
 scripts/fetch_ghosttykit.sh
@@ -73,7 +74,7 @@ xcodebuild test \
   -destination 'platform=iOS Simulator,name=iPhone 17,OS=latest'
 ```
 
-To build GhosttyKit yourself instead of fetching it, see
+For a separate development checkout of GhosttyKit, see
 [remux-ghostty](https://github.com/h3nock/remux-ghostty) and
 [scripts/build_release_ghosttykit.sh](scripts/build_release_ghosttykit.sh).
 

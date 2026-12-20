@@ -22,7 +22,7 @@ printf 'Building ReleaseFast GhosttyKit from %s\n' "$ghostty_root"
   # Unstripped, so the app's dSYM resolves Ghostty frames in crash reports to
   # file and line. The debug info stays in the dSYM; the app keeps Ghostty's
   # unwind tables.
-  zig build \
+  zig build -j4 \
     -Doptimize=ReleaseFast \
     -Dstrip=false \
     -Demit-xcframework=true \

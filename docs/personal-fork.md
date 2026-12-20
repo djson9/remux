@@ -18,6 +18,44 @@ remuxdev://open?server=example.com&target=work:2.1
 
 `server` is a saved connection UUID or unique hostname. `target` uses URL-encoded tmux `session:window.pane` syntax. Copy Link uses stable IDs such as `=work:@17.%42` (encode `%` as `%25`). IDs survive window reordering and renaming for the tmux server lifetime. Missing sessions or panes report an error; links never create sessions. Herdr sessions do not expose tmux pane links.
 
+## GhosttyKit
+
+Remux keeps [one patch](../scripts/ghosttykit/pane-startup.patch) against the
+[Remux Ghostty fork](https://github.com/h3nock/remux-ghostty). On attach,
+Ghostty requests the active pane’s captures first. Sessions with up to eight panes use one
+group. Larger sessions start with the active pane alone and load up to eight
+more after each group completes. Each batch checks the current selection and
+skips closed panes. A switch can still wait for a batch already in flight.
+
+Run `scripts/fetch_ghosttykit.sh` for local development and CI. A cache miss
+requires Zig 0.16.0 and the Xcode Metal toolchain. The script checks out the
+pinned commit without tags, applies the patch, then builds and verifies
+ReleaseFast. The source revision, Zig version, patch and build script determine
+the cache key. On the mini, builds live in `/Volumes/T4/Caches/remux-ghosttykit`.
+`--verify` checks the installed files. `--force` replaces a local development
+build with the pinned build.
+
+### Updating GhosttyKit
+
+Update `source_ref` in [the fetch script](../scripts/fetch_ghosttykit.sh) to
+the commit behind the new Remux GhosttyKit release. From the Remux root,
+use the same checkout and patch step as CI to test the update. The checkout
+omits tags because Ghostty expects semantic versions and the framework uses
+dates. On the mini, the script also points Xcode at the Metal tools on T4.
+
+```sh
+export TMPDIR=/Volumes/T4/tmp ZIG_GLOBAL_CACHE_DIR=/Volumes/T4/Caches/zig
+export PATH="/Volumes/T4/Toolchains/zig-aarch64-macos-0.16.0:$PATH"
+src="$(scripts/fetch_ghosttykit.sh --source)"
+(cd "$src" && zig build test -j4 -Demit-macos-app=false -Dtest-filter=remux.tmux)
+```
+
+If applying the patch fails, use the checkout path printed by the script.
+If the patch needs changes, edit `src/remux/tmux/viewer.zig` in that checkout,
+rerun the tests, then regenerate the patch with
+`git -C "$src" diff -- src/remux/tmux/viewer.zig > scripts/ghosttykit/pane-startup.patch`.
+Run the fetch script and its verification before building the app.
+
 ## Validation and OTA
 
 App tests runs the upstream unit suite and deep-link regressions. Its successful main push gates the Forgejo OTA job. The manual iOS private OTA workflow is also available. CI validates the site and OTA scripts.

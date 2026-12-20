@@ -1,0 +1,174 @@
+diff --git a/src/remux/tmux/viewer.zig b/src/remux/tmux/viewer.zig
+index 55d97a2..e970034 100644
+--- a/src/remux/tmux/viewer.zig
++++ b/src/remux/tmux/viewer.zig
+@@ -548,6 +548,7 @@ pub const Viewer = struct {
+         current_command: []const u8 = "",
+         current_path: []const u8 = "",
+         phase: Phase = .initial_hydrating,
++        hydration_deferred: bool = false,
+         active_screen: ScreenSet.Key = .primary,
+         has_history: bool = false,
+         cursor: ?CursorPosition = null,
+@@ -1871,16 +1872,18 @@ pub const Viewer = struct {
+         // Ensure we can add the windows
+         try self.windows.ensureTotalCapacity(self.alloc, windows.len);
+ 
+-        // Hydrate all newly discovered panes in one explicit command group.
+-        var added: std.ArrayList(usize) = .empty;
+-        defer added.deinit(self.alloc);
+-        {
+-            var panes_it = panes.iterator();
+-            while (panes_it.next()) |kv| {
+-                if (!self.panes.contains(kv.key_ptr.*)) try added.append(self.alloc, kv.key_ptr.*);
++        if (self.panes.count() == 0) {
++            for (panes.values()) |pane| pane.hydration_deferred = true;
++            try self.queueStartupBatch(&panes, windows, true);
++        } else {
++            // Newly opened panes need not wait for background captures.
++            var added: std.ArrayList(usize) = .empty;
++            defer added.deinit(self.alloc);
++            for (panes.keys()) |id| {
++                if (!self.panes.contains(id)) try added.append(self.alloc, id);
+             }
++            try self.queueHydrationGroup(&panes, added.items);
+         }
+-        try self.queueHydrationGroup(&panes, added.items);
+ 
+         // Transfer only the bounded UTF-8 suffixes that belong to newly
+         // discovered panes in this topology snapshot.
+@@ -2262,6 +2265,7 @@ pub const Viewer = struct {
+         const queued = self.command_queue.first() orelse
+             return error.UnexpectedCommandCompletion;
+         const refresh_pane_id = queued.refresh_pane_id;
++        const more_hydration = queued.more_hydration;
+         const command: Command = switch (queued.command) {
+             // I truly can't explain this. A simple `ptr.*` copy will cause
+             // our memory to become undefined when deleteOldest is called
+@@ -2278,6 +2282,10 @@ pub const Viewer = struct {
+         self.sent_command_count -= 1;
+         defer command.deinit(self.alloc);
+ 
++        // Even a skipped last member completes its group. A failed capture
++        // still goes through the normal topology recheck below.
++        if (more_hydration) try self.queueStartupBatch(&self.panes, self.windows.items, false);
++
+         const content = switch (completion) {
+             .success => |body| body,
+             .failure, .skipped => return self.receivedCommandFailure(
+@@ -2802,7 +2810,7 @@ pub const Viewer = struct {
+             const hydrate_terminal = if (refresh_id) |id| hydrate: {
+                 if (data.pane_id != id or pane.phase != .refreshing) continue;
+                 break :hydrate true;
+-            } else pane.phase == .initial_hydrating;
++            } else pane.phase == .initial_hydrating and !pane.hydration_deferred;
+ 
+             metadata_changed = try self.updatePaneMetadata(
+                 pane,
+@@ -3479,6 +3487,45 @@ pub const Viewer = struct {
+         return storage[0..len];
+     }
+ 
++    /// Keep a small session in one round trip. For larger sessions, send
++    /// only the selected pane first, then up to eight panes per round trip.
++    /// Re-read the topology so closed panes drop out and focus changes win.
++    fn queueStartupBatch(
++        self: *Viewer,
++        panes: *const PanesMap,
++        windows: []const Window,
++        first: bool,
++    ) Allocator.Error!void {
++        var ids: [8]usize = undefined;
++        const limit: usize = if (first and panes.count() > ids.len) 1 else ids.len;
++        var count: usize = 0;
++        for (windows) |window| {
++            if (!window.is_active) continue;
++            const id = window.active_pane_id;
++            if (panes.get(id)) |pane| {
++                if (pane.hydration_deferred) {
++                    ids[0] = id;
++                    count = 1;
++                }
++            }
++            break;
++        }
++        var more = false;
++        for (panes.keys(), panes.values()) |id, pane| {
++            if (!pane.hydration_deferred or (count > 0 and ids[0] == id)) continue;
++            if (count == limit) {
++                more = true;
++                break;
++            }
++            ids[count] = id;
++            count += 1;
++        }
++        if (count == 0) return;
++        try self.queueHydrationGroup(panes, ids[0..count]);
++        for (ids[0..count]) |id| panes.get(id).?.hydration_deferred = false;
++        self.command_queue.last().?.more_hydration = more;
++    }
++
+     /// Queue one command group hydrating `pane_ids`, each held in `panes`:
+     /// the shared pane state, then each pane's captures. Nothing is queued if
+     /// allocation fails.
+@@ -3698,6 +3745,7 @@ const State = enum {
+ const QueuedCommand = struct {
+     command: Command,
+     group_end: bool,
++    more_hydration: bool = false,
+     refresh_pane_id: ?usize = null,
+ };
+ 
+@@ -7949,3 +7997,52 @@ test "a detour and a recapture keep the program's pen" {
+         try expectCellForeground(pane, 3, 0, 1);
+     }
+ }
++
++fn testStartupBatch(viewer: *Viewer) !void {
++    var topology: std.Io.Writer.Allocating = .init(testing.allocator);
++    defer topology.deinit();
++    for (0..10) |i| {
++        try topology.writer.print("$1 @{d} {d} %{d} 83 44 {x},83x44,0,0,{d} {x},83x44,0,0,{d} win\n", .{
++            i, @intFromBool(i == 9), i, 0xb7dd + i, i, 0xb7dd + i, i,
++        });
++    }
++    _ = viewer.next(.handshake_ok);
++    _ = viewer.next(.{ .tmux = .{ .session_changed = .{ .id = 1, .name = "s" } } });
++    _ = testComplete(viewer, "3.5a");
++    const first = testComplete(viewer, topology.written());
++    try testing.expect(testCommandWith(first, "capture-pane -p -P -C -t %9") != null);
++    try testing.expectEqual(5, viewer.sent_command_count);
++}
++
++test "startup captures the selected pane first and follows focus between batches" {
++    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
++    defer viewer.deinit();
++    try testStartupBatch(&viewer);
++    _ = testComplete(&viewer, testStateLine(9, 83, 44));
++    for (0..3) |_| try expectNoCommand(testComplete(&viewer, ""));
++    try expectNoCommand(testSelectWindow(&viewer, 8));
++    const next = testComplete(&viewer, "");
++    try testing.expectEqual(Viewer.Pane.Phase.live, viewer.panes.get(9).?.phase);
++    const group = testCommandWith(next, "capture-pane -p -P -C -t %8").?;
++    try testing.expectEqualStrings("capture-pane -p -P -C -t %8", group.members[4]);
++    try testing.expectEqual(33, viewer.sent_command_count);
++    for (0..33) |_| _ = testComplete(&viewer, "");
++    try testing.expectEqual(5, viewer.sent_command_count);
++    for (0..5) |_| _ = testComplete(&viewer, "");
++    try testing.expect(viewer.command_queue.empty());
++    for (viewer.panes.values()) |pane| try testing.expectEqual(Viewer.Pane.Phase.live, pane.phase);
++}
++
++test "skipped startup captures still advance background loading" {
++    var viewer = try Viewer.init(testing.io, testing.allocator, .{});
++    defer viewer.deinit();
++    try testStartupBatch(&viewer);
++    _ = testComplete(&viewer, testStateLine(9, 83, 44));
++    _ = viewer.next(.{ .command_complete = .failure });
++    for (0..3) |_| _ = viewer.next(.{ .command_complete = .skipped });
++    try testing.expectEqual(34, viewer.sent_command_count); // recheck and eight panes
++    _ = testComplete(&viewer, ""); // pane 9 closed
++    for (0..38) |_| _ = testComplete(&viewer, "");
++    try testing.expect(viewer.command_queue.empty());
++    for (0..9) |id| try testing.expectEqual(Viewer.Pane.Phase.live, viewer.panes.get(id).?.phase);
++}

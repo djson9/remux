@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Downloads the prebuilt ReleaseFast GhosttyKit.xcframework release asset and
-# places it at the path configured in project.yml, so building Remux does not
-# require Zig or a Ghostty checkout.
-
-release_tag="ghosttykit-20261129"
-asset_sha256="f18245d9e6d0008bd9e4905706e83151b66af28b01a3641ab51601ce3460928d"
-asset_url="https://github.com/h3nock/remux-ghostty/releases/download/${release_tag}/GhosttyKit.xcframework.zip"
-
+# Pin h3nock/remux-ghostty (ghosttykit-20261129) and the small patch together.
+# A clean checkout or a CI job can reuse the same verified local build.
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source_ref="6b6a5143cf6a8834f9b2c3c019f735874690b557"
+zig_version="0.16.0"
+patch="$repo_root/scripts/ghosttykit/pane-startup.patch"
+builder="$repo_root/scripts/build_release_ghosttykit.sh"
+build_id="$(
+  { printf '%s\n' "$source_ref" "$zig_version"; cat "$patch" "$builder"; } |
+    shasum -a 256 | awk '{print $1}'
+)"
+release_tag="remux-${build_id:0:12}"
+
 # Must match the framework path in project.yml.
 framework_parent="$repo_root/../ghostty-remux-upstream-rebuild/macos"
 framework_path="$framework_parent/GhosttyKit.xcframework"
@@ -18,7 +22,7 @@ framework_path="$framework_parent/GhosttyKit.xcframework"
 provenance_path="$framework_parent/.ghosttykit-provenance"
 
 usage() {
-  echo "Usage: scripts/fetch_ghosttykit.sh [--force | --verify]" >&2
+  echo "Usage: scripts/fetch_ghosttykit.sh [--force | --verify | --source]" >&2
   exit 2
 }
 
@@ -27,15 +31,48 @@ case "${1:-}" in
   "") ;;
   --force) mode="force" ;;
   --verify) mode="verify" ;;
+  --source) mode="source" ;;
   *) usage ;;
 esac
 [[ $# -le 1 ]] || usage
+
+cache_root="${XDG_CACHE_HOME:-$HOME/Library/Caches}"
+if [[ -d /Volumes/T4 ]]; then
+  cache_root=/Volumes/T4/Caches
+  export TMPDIR=/Volumes/T4/tmp
+  export PATH="/Volumes/T4/Toolchains/zig-aarch64-macos-$zig_version:$PATH"
+fi
+export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$cache_root/zig}"
+
+prepare_source() {
+  local source_dir="$1"
+  git init -q "$source_dir"
+  git -C "$source_dir" fetch --depth=1 --no-tags https://github.com/h3nock/remux-ghostty.git "$source_ref"
+  git -C "$source_dir" checkout -q --detach "$source_ref"
+  git -C "$source_dir" apply "$patch"
+  # The mini keeps Xcode's optional Metal toolchain on T4. Give xcrun
+  # absolute tool paths in this disposable checkout, preserving SDK selection.
+  local metal_bin=/Volumes/T4/Toolchains/Metal/Metal.xctoolchain/usr/bin
+  if [[ -x "$metal_bin/metal" && -x "$metal_bin/metallib" ]]; then
+    sed -i '' -E "s|sdk, \"(metal(lib)?)\"|sdk, \"$metal_bin/\\1\"|" \
+      "$source_dir/src/build/MetallibStep.zig"
+  fi
+}
+
+# Maintainers can inspect and test the exact sources without installing a build.
+if [[ "$mode" == "source" ]]; then
+  source_dir="$(mktemp -d "${TMPDIR%/}/remux-ghostty.XXXXXX")"
+  echo "Preparing Ghostty in $source_dir" >&2
+  prepare_source "$source_dir" >&2
+  printf '%s\n' "$source_dir"
+  exit 0
+fi
 
 # Hashes every file in the framework. It is recorded at install so a build
 # written over this path later no longer passes as the release: Ghostty's own
 # build writes here without touching the provenance record.
 framework_digest() {
-  (cd "$framework_path" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256) |
+  (cd "${1:-$framework_path}" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256) |
     shasum -a 256 | awk '{print $1}'
 }
 
@@ -54,7 +91,7 @@ installed_state() {
     echo local-build
   elif [[ "$installed_kind" != "release" ]]; then
     echo unrecorded
-  elif [[ "$installed_ref" != "$release_tag" || "$installed_sha" != "$asset_sha256" ]]; then
+  elif [[ "$installed_ref" != "$release_tag" || "$installed_sha" != "$build_id" ]]; then
     echo other-release
   elif [[ -z "$installed_digest" ]]; then
     echo undigested
@@ -110,33 +147,47 @@ if [[ "$mode" == "install" ]]; then
   esac
 fi
 
-workdir="$(mktemp -d)"
-trap 'rm -rf "$workdir"' EXIT
-zip_path="$workdir/GhosttyKit.xcframework.zip"
+cache="$cache_root/remux-ghosttykit/$build_id"
+cached_framework="$cache/GhosttyKit.xcframework"
 
-echo "Downloading GhosttyKit ($release_tag)..."
-curl --fail --location --progress-bar --output "$zip_path" "$asset_url"
+# Build away from the installed copy. Publish only a complete, verified
+# framework and leave the previous installation intact on build failure.
+build_cache() (
+  if [[ "$(zig version 2>/dev/null || true)" != "$zig_version" ]]; then
+    echo "Building GhosttyKit requires Zig $zig_version and Xcode with Metal." >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$cache")"
+  workdir="$(mktemp -d "$cache.XXXXXX")"
+  trap 'rm -rf "$workdir"' EXIT
+  source_dir="$workdir/source"
+  prepare_source "$source_dir"
+  GHOSTTY_SOURCE_DIR="$source_dir" "$builder"
 
-echo "Verifying checksum..."
-actual_sha256="$(shasum -a 256 "$zip_path" | awk '{print $1}')"
-if [[ "$actual_sha256" != "$asset_sha256" ]]; then
-  echo "Checksum mismatch for downloaded GhosttyKit archive." >&2
-  echo "  expected: $asset_sha256" >&2
-  echo "  actual:   $actual_sha256" >&2
+  mkdir "$workdir/release"
+  mv "$source_dir/macos/GhosttyKit.xcframework" "$workdir/release/"
+  framework_digest "$workdir/release/GhosttyKit.xcframework" >"$workdir/release/digest"
+  if [[ ! -d "$cache" ]]; then
+    mv "$workdir/release" "$cache"
+  fi
+)
+
+if [[ ! -d "$cache" ]]; then
+  build_cache
+fi
+
+echo "Installing $release_tag at $framework_path"
+mkdir -p "$framework_parent"
+stage="$(mktemp -d "$framework_parent/.ghosttykit.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+ditto "$cached_framework" "$stage/GhosttyKit.xcframework"
+digest="$(framework_digest "$stage/GhosttyKit.xcframework")"
+if [[ "$digest" != "$(cat "$cache/digest")" ]]; then
+  echo "GhosttyKit cache damaged. Remove $cache and retry." >&2
   exit 1
 fi
 
-echo "Installing to $framework_path"
-mkdir -p "$framework_parent"
 rm -f "$provenance_path"
 rm -rf "$framework_path"
-ditto -x -k "$zip_path" "$framework_parent"
-
-if [[ ! -d "$framework_path" ]]; then
-  echo "Archive did not contain GhosttyKit.xcframework at its root." >&2
-  exit 1
-fi
-
-printf 'release %s %s %s\n' "$release_tag" "$asset_sha256" "$(framework_digest)" >"$provenance_path"
-
-echo "Done. Generate the project with 'xcodegen generate' and build."
+mv "$stage/GhosttyKit.xcframework" "$framework_path"
+printf 'release %s %s %s\n' "$release_tag" "$build_id" "$digest" >"$provenance_path"

@@ -8,6 +8,14 @@ import PhotosUI
 import UniformTypeIdentifiers
 import GameController
 
+/// Lives across replacement of the terminal view, only for the duration of a link.
+struct PaneLinkRefresh: Equatable {
+    let id: UUID
+    let workspaceID: SavedWorkspace.ID
+    let frame: CGImage?
+    let showStatusAt = ContinuousClock.now.advanced(by: .milliseconds(450))
+}
+
 struct GhosttySurfaceScreenPresentation: Equatable {
     let workspaceID: SavedWorkspace.ID
     var serverID: SavedServer.ID? = nil
@@ -16,6 +24,7 @@ struct GhosttySurfaceScreenPresentation: Equatable {
     let terminalTheme: TerminalTheme
     let toolbarKeys: TerminalToolbarKeys
     let loadingTitle: String
+    var paneLinkRefresh: PaneLinkRefresh? = nil
 }
 
 struct GhosttyAttachmentInputOwnerProjection: Equatable {
@@ -66,6 +75,7 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
     }
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
     @ObservedObject private var model: Model
     private let composer: GhosttyComposerModel
@@ -426,6 +436,14 @@ struct GhosttySurfaceScreen<Model: GhosttyTerminalScreenModeling>: View {
                             onCancel: onShowLibrary,
                             onTrustHostKey: onTrustHostKey
                         )
+                        .opacity(presentation.paneLinkRefresh == nil ? 1 : 0)
+                        .overlay {
+                            if let refresh = presentation.paneLinkRefresh {
+                                PaneLinkRefreshView(refresh: refresh, theme: presentation.terminalTheme)
+                                    .transition(.asymmetric(insertion: .identity, removal: .opacity))
+                            }
+                        }
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: presentation.paneLinkRefresh == nil)
                     }
                     .overlay {
                         GhosttyKeyboardCursorTrackpadStick(feedback: trackpadDriver.feedback)

@@ -282,3 +282,43 @@ private extension View {
             .contentShape(shape)
     }
 }
+
+/// No terminal gestures pass through the still frame. The toolbar remains usable.
+struct PaneLinkRefreshView: View {
+    let refresh: PaneLinkRefresh
+    let theme: TerminalTheme
+    @Environment(\.displayScale) private var displayScale
+    @State private var showStatus = false
+
+    var body: some View {
+        Color(uiColor: theme.terminalBackgroundUIColor)
+            // The cell grid is centered in the available width.
+            .overlay(alignment: .top) {
+                if let frame = refresh.frame {
+                    Image(decorative: frame, scale: displayScale)
+                }
+            }
+            .clipped()
+            .overlay(alignment: .topTrailing) {
+                if showStatus {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini).tint(.white)
+                        Text("Updating").font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.7), in: Capsule())
+                    .padding(10)
+                    .accessibilityIdentifier("terminal.status.updating")
+                }
+            }
+            .task(id: refresh.id) {
+                showStatus = false
+                do {
+                    try await Task.sleep(until: refresh.showStatusAt, clock: .continuous)
+                    withAnimation(.easeIn(duration: 0.15)) { showStatus = true }
+                } catch {}
+            }
+    }
+}

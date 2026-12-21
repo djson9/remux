@@ -18,10 +18,16 @@ remuxdev://open?server=example.com&target=work:2.1
 
 `server` is a saved connection UUID or unique hostname. `target` uses URL-encoded tmux `session:window.pane` syntax. Copy Link uses stable IDs such as `=work:@17.%42` (encode `%` as `%25`). IDs survive window reordering and renaming for the tmux server lifetime. Missing sessions or panes report an error; links never create sessions. Herdr sessions do not expose tmux pane links.
 
-The first pane link to a tmux connection that was open in the background
-reattaches to the running session for a current snapshot. The previous
-control channel drains offscreen. Returning to the app normally or opening
-another link on the new connection keeps the existing attachment.
+On the first link after backgrounding, Remux asks the existing tmux client to
+resolve the pane. A reply within 300 ms lets it reuse the connection. If output
+is backed up or the client is disconnected, Remux reattaches for a fresh
+snapshot and lets the old channel drain offscreen. Ordinary foregrounding
+and subsequent links skip this check.
+
+For links with stable IDs, Remux holds the linked pane’s last rendered frame
+in memory during the refresh, when available. An “Updating” badge appears
+after 450 ms. The frame is released when the live pane is ready, the link
+fails, or navigation is cancelled.
 
 ## GhosttyKit
 

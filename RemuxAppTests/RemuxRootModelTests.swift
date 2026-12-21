@@ -55,7 +55,19 @@ final class RemuxRootModelTests: XCTestCase {
         XCTAssertEqual(factory.createdTargets.last?.opening, .attach)
     }
 
-    func testPaneLinkAfterBackgroundReattachesOnceEvenWithALiveClient() async throws {
+    func testPaneLinkAfterBackgroundReattachesOnceWhenOutputIsBackedUp() async throws {
+        try await checkBackgroundPaneLink(responsive: false)
+    }
+
+    func testPaneLinkAfterBackgroundReusesAResponsiveClient() async throws {
+        try await checkBackgroundPaneLink(responsive: true)
+    }
+
+    func testPaneLinkFollowsForegroundRecoveryDuringProbe() async throws {
+        try await checkBackgroundPaneLink(responsive: false, recoverDuringProbe: true)
+    }
+
+    private func checkBackgroundPaneLink(responsive: Bool, recoverDuringProbe: Bool = false) async throws {
         let pair = makePasswordBackedServer()
         let workspace = SavedWorkspace(serverID: pair.server.id, sessionName: "main")
         let factory = RecordingTerminalScreenModelFactory()
@@ -64,7 +76,7 @@ final class RemuxRootModelTests: XCTestCase {
             workspaces: [workspace],
             identities: [pair.identity],
             transportFactory: { _, _, _ in
-                DeterministicTmuxControlTransport(chunks: [RemuxAppDependencies.uiTestingTmuxTranscript()])
+                PaneLinkTestTransport(responsive: responsive)
             },
             terminalScreenModelFactory: factory.factory
         )
@@ -93,19 +105,47 @@ final class RemuxRootModelTests: XCTestCase {
                 throw error
             }
             XCTAssertTrue(routed)
+            XCTAssertNil(model.paneLinkRefresh)
+        }
+
+        if recoverDuringProbe {
+            let open = Task { try await model.openTerminalLink(link) }
+            defer { open.cancel() }
+            let probing = await waitUntil { model.paneLinkRefresh != nil }
+            XCTAssertTrue(probing)
+            model.reconnectActiveSession(original.id, source: .foreground)
+            let recovered = try XCTUnwrap(model.activeSessions.first)
+            let adapter = model.terminalRuntime(for: recovered).tmuxModel.terminalScreenAdapter
+            let routed = await waitUntil { adapter.externalNavigationRevision > 0 }
+            XCTAssertTrue(routed)
+            XCTAssertEqual(factory.createdKeys.count, 2)
+            return
+        }
+        if !responsive {
+            let cancelled = Task { try await model.openTerminalLink(link) }
+            let probing = await waitUntil { model.paneLinkRefresh != nil }
+            XCTAssertTrue(probing)
+            cancelled.cancel()
+            _ = await cancelled.result
+            XCTAssertNil(model.paneLinkRefresh)
+            XCTAssertEqual(factory.createdKeys.count, 1)
         }
         try await routeLink()
         let replacement = try XCTUnwrap(model.activeSessions.first)
-        XCTAssertNotEqual(replacement.instanceID, original.instanceID)
-        XCTAssertEqual(factory.createdTargets.last?.opening, .attachPane(windowID: 0, paneID: 0))
+        if responsive {
+            XCTAssertEqual(replacement.instanceID, original.instanceID)
+        } else {
+            XCTAssertNotEqual(replacement.instanceID, original.instanceID)
+            XCTAssertEqual(factory.createdTargets.last?.opening, .attachPane(windowID: 0, paneID: 0))
+        }
         XCTAssertEqual(model.activeSessions.count, 1)
-        XCTAssertFalse(model.hasTerminalRuntime(for: original))
+        XCTAssertEqual(model.hasTerminalRuntime(for: original), responsive)
 
         model.handleAppLifecyclePhase(.inactive)
         model.handleAppLifecyclePhase(.active)
         try await routeLink()
         XCTAssertEqual(model.activeSessions.first?.instanceID, replacement.instanceID)
-        XCTAssertEqual(factory.createdKeys.count, 2)
+        XCTAssertEqual(factory.createdKeys.count, responsive ? 1 : 2)
     }
 
     func testPaneLinkRequiresASavedServerAndKeepsLibraryVisible() async {
@@ -6415,6 +6455,46 @@ private final class RecordingRootTransportFactory: @unchecked Sendable {
         recordedEvents.removeAll()
         recordedTargets.removeAll()
         lock.unlock()
+    }
+}
+
+private actor PaneLinkTestTransport: TmuxControlTransport {
+    private let stream = AsyncThrowingStream<Data, Error>.makeStream()
+    nonisolated var receivedBytes: AsyncThrowingStream<Data, Error> { stream.stream }
+    let responsive: Bool
+    private var replyID = 11
+
+    init(responsive: Bool) {
+        self.responsive = responsive
+    }
+
+    func start(initialViewport: TmuxControlViewport?) async throws {
+        stream.continuation.yield(RemuxAppDependencies.uiTestingTmuxTranscript())
+    }
+
+    func send(_ data: Data) async throws {
+        if TmuxControlClientExit.isRequested(in: data) {
+            stream.continuation.finish()
+        } else if responsive {
+            for command in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+                // The viewport claim precedes the pane query on foregrounding.
+                let body: String
+                if command == "select-window" {
+                    body = ""
+                } else if command.hasPrefix("list-panes -t '=main:@0.%0'") {
+                    body = "main\t@0\t%0\t0\t1\n"
+                } else {
+                    continue
+                }
+                let tag = "\(replyID) \(replyID) 1"
+                stream.continuation.yield(Data("%begin \(tag)\n\(body)%end \(tag)\n".utf8))
+                replyID += 1
+            }
+        }
+    }
+
+    func close(disposition: TmuxControlTransportCloseDisposition) async {
+        stream.continuation.finish()
     }
 }
 

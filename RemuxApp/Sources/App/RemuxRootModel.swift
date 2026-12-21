@@ -179,6 +179,7 @@ struct ActiveTerminalScreenEntry: Identifiable {
     init(
         session: ActiveTerminalSession,
         runtime: TerminalRuntime,
+        paneLinkRefresh: PaneLinkRefresh? = nil,
         attachmentTransferServiceFactory: @escaping @Sendable () -> any GhosttyAttachmentTransferService,
         terminalPreviewClientFactory: @escaping @Sendable () -> TerminalPreviewClient?
     ) {
@@ -194,7 +195,8 @@ struct ActiveTerminalScreenEntry: Identifiable {
             toolbarKeys: session.target.terminalSettings.toolbarKeys,
             loadingTitle: TerminalRuntimeStatusPresentation.projection(
                 for: session.runtimeState
-            ).loadingTitle ?? TerminalRuntimeStatusPresentation.defaultLoadingTitle
+            ).loadingTitle ?? TerminalRuntimeStatusPresentation.defaultLoadingTitle,
+            paneLinkRefresh: paneLinkRefresh
         )
         self.runtime = runtime
         self.attachmentTransferServiceFactory = attachmentTransferServiceFactory
@@ -520,6 +522,7 @@ final class RemuxRootModel: ObservableObject {
         didSet { Haptic.follow(terminalSettings) }
     }
     @Published private(set) var terminalSettingsSaveFailed = false
+    @Published private(set) var paneLinkRefresh: PaneLinkRefresh?
     @Published private(set) var activeSessions: [ActiveTerminalSession] = []
     @Published private(set) var isSetupActionInProgress = false
     @Published private(set) var sessionDiscoveries: [SavedServer.ID: ServerSessionDiscovery] = [:]
@@ -538,6 +541,7 @@ final class RemuxRootModel: ObservableObject {
             return ActiveTerminalScreenEntry(
                 session: session,
                 runtime: runtime,
+                paneLinkRefresh: paneLinkRefresh?.workspaceID == session.id ? paneLinkRefresh : nil,
                 attachmentTransferServiceFactory: { [dependencies, serverTarget] in
                     dependencies.makeAttachmentTransferService(for: serverTarget)
                 },
@@ -1500,6 +1504,28 @@ final class RemuxRootModel: ObservableObject {
         }
     }
 
+    /// A reply on this same control stream has to pass the output queued ahead of it.
+    /// Never wait for a long backlog or let a late reply select a pane on a new client.
+    private func confirmLivePane(
+        _ link: RemuxTerminalDeepLink, session: TmuxTerminalSession
+    ) async throws -> TmuxResolvedPaneTarget? {
+        let (replies, continuation) = AsyncStream<TmuxResolvedPaneTarget>.makeStream()
+        let timeout = Task {
+            try await Task.sleep(for: .milliseconds(300))
+            continuation.finish()
+        }
+        defer { timeout.cancel() }
+        session.controller.requestResolvePaneTarget(link.target) { target in
+            if let target { continuation.yield(target) }
+            continuation.finish()
+        }
+        var iterator = replies.makeAsyncIterator()
+        let target = await iterator.next()
+        try Task.checkCancellation()
+        guard target?.sessionName == link.sessionName, session.state == .ready else { return nil }
+        return target
+    }
+
     func openTerminalLink(_ link: RemuxTerminalDeepLink) async throws {
         guard connectionSetup == nil else { throw RemuxTerminalDeepLink.OpenError.busy }
         let matches = library.servers.filter {
@@ -1509,16 +1535,51 @@ final class RemuxRootModel: ObservableObject {
         guard let server = matches.first else { throw RemuxTerminalDeepLink.OpenError.savedServer }
         guard matches.count == 1 else { throw RemuxTerminalDeepLink.OpenError.ambiguousServer }
 
+        let resolution = PaneLinkResolution()
+        var requested = false
+        let refreshID = UUID()
+        defer {
+            if paneLinkRefresh?.id == refreshID { paneLinkRefresh = nil }
+        }
         let opening: SessionOpening = link.stablePane.map {
             .attachPane(windowID: $0.windowID, paneID: $0.paneID)
         } ?? .attach
         if let active = activeSessions.first(where: {
             $0.target.workspace.backend == .tmux && $0.target.server.id == server.id && $0.target.workspace.sessionName == link.sessionName
         }) {
-            // Don't replay a suspended control client's output into a linked pane.
-            // Reattach to the running session while the old channel drains offscreen.
-            if active.runtimeState.disconnectedReason != nil ||
-                backgroundedAttempts.contains(TerminalRuntimeAttemptKey(session: active)) {
+            let key = TerminalRuntimeAttemptKey(session: active)
+            var needsAttach = active.runtimeState.disconnectedReason != nil
+            if backgroundedAttempts.contains(key),
+               case .tmux(let screen) = terminalRuntime(for: active), let session = screen.session {
+                // Only show a frame belonging to this exact link. Name/index targets
+                // can point at another pane after a window was reordered.
+                let frame = link.stablePane.flatMap { target -> CGImage? in
+                    guard session.topology?.panes.contains(where: {
+                        $0.id == target.paneID && $0.windowID == target.windowID
+                    }) == true else { return nil }
+                    return session.surfacesByPaneID[target.paneID]?.renderer.currentRendererSnapshot()
+                }
+                paneLinkRefresh = PaneLinkRefresh(id: refreshID, workspaceID: active.id, frame: frame)
+                let previousState = state
+                let target = !needsAttach && session.state == .ready
+                    ? try await confirmLivePane(link, session: session) : nil
+                guard state == previousState, paneLinkRefresh?.id == refreshID else {
+                    throw CancellationError()
+                }
+                if !hasTerminalRuntime(for: active) {
+                    // Foreground recovery may already have replaced a dead client.
+                    // Resolve the link on its successor without starting a third one.
+                    guard state == .terminal(active.id) else { throw CancellationError() }
+                    needsAttach = false
+                } else if let target {
+                    backgroundedAttempts.remove(key)
+                    resolution.complete(target)
+                    requested = true
+                } else {
+                    needsAttach = true
+                }
+            }
+            if needsAttach {
                 reconnectActiveSession(active.id, source: .activeSessionTap, linkOpening: opening)
             } else {
                 showActiveSession(active.id)
@@ -1541,8 +1602,6 @@ final class RemuxRootModel: ObservableObject {
               active.target.workspace.sessionName == link.sessionName else { throw RemuxTerminalDeepLink.OpenError.connection }
         guard case .tmux(let screen) = terminalRuntime(for: active) else { throw RemuxTerminalDeepLink.OpenError.connection }
         screen.terminalScreenAdapter.prepareForExternalNavigation()
-        let resolution = PaneLinkResolution()
-        var requested = false
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(30))
         while clock.now < deadline {

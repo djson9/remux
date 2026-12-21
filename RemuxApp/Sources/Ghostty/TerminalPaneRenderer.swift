@@ -730,7 +730,7 @@ final class TerminalPaneRenderer {
         managedSurface.beginRendererRecovery(snapshot: snapshot)
     }
 
-    private func currentRendererSnapshot() -> CGImage? {
+    func currentRendererSnapshot() -> CGImage? {
         guard let layer = GhosttyIOSurfaceFrame.rendererLayer(in: view.layer),
               let frame = try? GhosttyIOSurfaceFrame.read(from: layer)
         else { return nil }

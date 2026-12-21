@@ -131,6 +131,12 @@ final class TmuxTerminalSession: ObservableObject {
 
     // MARK: Connection
 
+    /// The controller publishes .attaching only after SSH opens its channel.
+    /// Until then the initial .detached(nil) is not a connection failure.
+    var isOpeningTransport: Bool {
+        linkIsActive && state == .detached(nil)
+    }
+
     func connect(viewport: TmuxControlViewport?, opening: SessionOpening = .attach) {
         guard !isShutDown, !didStartLink, let viewport else { return }
         didStartLink = true

@@ -556,6 +556,9 @@ final class RemuxRootModel: ObservableObject {
     private var currentAppLifecyclePhase: GhosttyAppLifecyclePhase?
     /// Set on going to the background, cleared by the connection check on return.
     private var hasBeenInBackground = false
+    /// A live SSH channel can still have pre-resume output in flight.
+    /// A replacement attachment starts from its own snapshot.
+    private var backgroundedAttempts: Set<TerminalRuntimeAttemptKey> = []
     private let networkPathObserver: any RemuxNetworkPathObserving
     private var currentSetupID: UUID?
     private var activeSetupAction: SetupAction?
@@ -1512,7 +1515,10 @@ final class RemuxRootModel: ObservableObject {
         if let active = activeSessions.first(where: {
             $0.target.workspace.backend == .tmux && $0.target.server.id == server.id && $0.target.workspace.sessionName == link.sessionName
         }) {
-            if active.runtimeState.disconnectedReason != nil {
+            // Don't replay a suspended control client's output into a linked pane.
+            // Reattach to the running session while the old channel drains offscreen.
+            if active.runtimeState.disconnectedReason != nil ||
+                backgroundedAttempts.contains(TerminalRuntimeAttemptKey(session: active)) {
                 reconnectActiveSession(active.id, source: .activeSessionTap, linkOpening: opening)
             } else {
                 showActiveSession(active.id)
@@ -2072,6 +2078,7 @@ final class RemuxRootModel: ObservableObject {
         currentAppLifecyclePhase = phase
         if phase == .background {
             hasBeenInBackground = true
+            backgroundedAttempts = Set(terminalRuntimes.keys)
             cancelAllSessionRefreshes()
         }
         // A connection can die silently while the app is suspended (the network changed, a router dropped it), and
@@ -2824,6 +2831,7 @@ final class RemuxRootModel: ObservableObject {
         let removed = terminalRuntimes.filter(shouldStop)
         for (key, runtime) in removed {
             terminalRuntimes[key] = nil
+            backgroundedAttempts.remove(key)
             // As Herdr's client drops a machine's notifications when it lets the machine go.
             if case .herdr = runtime { herdrNotifications.retire(key.workspaceID) }
         }

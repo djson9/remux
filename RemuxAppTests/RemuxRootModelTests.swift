@@ -55,6 +55,59 @@ final class RemuxRootModelTests: XCTestCase {
         XCTAssertEqual(factory.createdTargets.last?.opening, .attach)
     }
 
+    func testPaneLinkAfterBackgroundReattachesOnceEvenWithALiveClient() async throws {
+        let pair = makePasswordBackedServer()
+        let workspace = SavedWorkspace(serverID: pair.server.id, sessionName: "main")
+        let factory = RecordingTerminalScreenModelFactory()
+        let harness = makeHarness(
+            servers: [pair.server],
+            workspaces: [workspace],
+            identities: [pair.identity],
+            transportFactory: { _, _, _ in
+                DeterministicTmuxControlTransport(chunks: [RemuxAppDependencies.uiTestingTmuxTranscript()])
+            },
+            terminalScreenModelFactory: factory.factory
+        )
+        let model = harness.model
+        try await harness.credentialHelper.savePassword("secret", for: pair.server.id)
+        await model.load()
+        model.handleAppLifecyclePhase(.active)
+        await model.connect(to: workspace.id)
+        let original = try XCTUnwrap(model.activeSessions.first)
+        let oldScreen = model.terminalRuntime(for: original).tmuxModel
+        let ready = await waitUntil(timeout: 5) { oldScreen.session?.state == .ready }
+        XCTAssertTrue(ready)
+
+        model.handleAppLifecyclePhase(.background)
+        model.handleAppLifecyclePhase(.active)
+        XCTAssertEqual(factory.createdKeys.count, 1, "Foreground alone keeps the existing client")
+
+        // The harness has no visible renderer. Stop waiting after routing the link.
+        let link = RemuxTerminalDeepLink(server: pair.server.id.uuidString, target: "=main:@0.%0")
+        func routeLink() async throws {
+            await model.showLibrary()
+            let open = Task { try await model.openTerminalLink(link) }
+            let routed = await waitUntil { model.state == .terminal(workspace.id) }
+            open.cancel()
+            if case .failure(let error) = await open.result, !(error is CancellationError) {
+                throw error
+            }
+            XCTAssertTrue(routed)
+        }
+        try await routeLink()
+        let replacement = try XCTUnwrap(model.activeSessions.first)
+        XCTAssertNotEqual(replacement.instanceID, original.instanceID)
+        XCTAssertEqual(factory.createdTargets.last?.opening, .attachPane(windowID: 0, paneID: 0))
+        XCTAssertEqual(model.activeSessions.count, 1)
+        XCTAssertFalse(model.hasTerminalRuntime(for: original))
+
+        model.handleAppLifecyclePhase(.inactive)
+        model.handleAppLifecyclePhase(.active)
+        try await routeLink()
+        XCTAssertEqual(model.activeSessions.first?.instanceID, replacement.instanceID)
+        XCTAssertEqual(factory.createdKeys.count, 2)
+    }
+
     func testPaneLinkRequiresASavedServerAndKeepsLibraryVisible() async {
         let harness = makeHarness()
         await harness.model.load()

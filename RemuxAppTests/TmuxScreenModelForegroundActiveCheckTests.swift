@@ -194,6 +194,11 @@ final class TmuxScreenModelForegroundActiveCheckTests: XCTestCase {
             }
         }
 
+        // A replacement inherits the active phase before SSH can publish .attaching.
+        XCTAssertEqual(model.session?.state, .detached(nil))
+        model.handleAppLifecyclePhase(.active)
+        XCTAssertTrue(updates.allSatisfy { $0.source != .foreground })
+
         try await waitUntil("transport did not start") {
             await transport.didStart()
         }

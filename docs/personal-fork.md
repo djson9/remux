@@ -18,6 +18,11 @@ remuxdev://open?server=example.com&target=work:2.1
 
 `server` is a saved connection UUID or unique hostname. `target` uses URL-encoded tmux `session:window.pane` syntax. Copy Link uses stable IDs such as `=work:@17.%42` (encode `%` as `%25`). IDs survive window reordering and renaming for the tmux server lifetime. Missing sessions or panes report an error; links never create sessions. Herdr sessions do not expose tmux pane links.
 
+The first pane link to a tmux connection that was open in the background
+reattaches to the running session for a current snapshot. The previous
+control channel drains offscreen. Returning to the app normally or opening
+another link on the new connection keeps the existing attachment.
+
 ## GhosttyKit
 
 Remux keeps [one patch](../scripts/ghosttykit/pane-startup.patch) against the

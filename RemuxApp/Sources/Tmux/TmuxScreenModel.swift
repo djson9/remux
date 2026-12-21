@@ -291,6 +291,7 @@ final class TmuxScreenModel: ObservableObject {
             return .disconnected(Self.runtimeStartFailureReason)
         }
 
+        guard !session.isOpeningTransport else { return nil }
         switch session.state {
         case .attaching, .syncing, .ready:
             return nil
